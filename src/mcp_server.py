@@ -285,6 +285,10 @@ def _prepare_stdio_approval_args(
         prepared["_mcp_approval_grant"] = _issue_approval_grant(task_id, card)
         agx_auto.audit_event(ga.BASE_DIR, "auto_allow", task_id, auto_decision.get("reason", "policy_match"))
         return prepared
+    agx_auto.audit_event(
+        ga.BASE_DIR, "approval_fallback", task_id,
+        str(auto_decision.get("reason") or "policy_rejected")
+    )
     if transport != "stdio":
         raise PermissionError("Trusted approval is available only through an interactive stdio MCP Host.")
     decision = _request_client_approval(task_id, card)

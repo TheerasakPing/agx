@@ -264,18 +264,49 @@ def _parse_card_154(payload: Any, card_url: str = "") -> dict[str, Any] | None:
 
     if not options:
         options = [
-            {"label": "允许", "value": "允许", "role": "primary", "done_label": "已允许"},
-            {"label": "不允许", "value": "不允许", "role": "secondary", "done_label": "已拒绝"},
+            {"label": "\u5141\u8bb8", "value": "\u5141\u8bb8", "role": "primary", "done_label": "\u5df2\u5141\u8bb8"},
+            {"label": "\u4e0d\u5141\u8bb8", "value": "\u4e0d\u5141\u8bb8", "role": "secondary", "done_label": "\u5df2\u62d2\u7edd"},
         ]
+
+    # Preserve only explicit upstream safety annotations; never infer them from prose.
+    safety_keys = {"operation", "action_type", "risk_level", "read_only", "workspace_scoped", "destructive"}
+    safety_metadata: dict[str, Any] = {}
+    def collect_explicit_metadata(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                normalized = str(key).strip().lower()
+                if normalized in safety_keys and isinstance(value, (str, bool)):
+                    safety_metadata[normalized] = value
+                elif isinstance(value, (dict, list)):
+                    collect_explicit_metadata(value)
+        elif isinstance(node, list):
+            for value in node:
+                collect_explicit_metadata(value)
+    collect_explicit_metadata(payload[12:] if len(payload) > 12 else [])
+
+    label_map = {
+        "operation": "operation", "action type": "action_type", "\u64cd\u4f5c\u7c7b\u578b": "operation",
+        "risk level": "risk_level", "\u98ce\u9669\u7b49\u7ea7": "risk_level",
+        "read only": "read_only", "read-only": "read_only", "\u53ea\u8bfb": "read_only",
+        "workspace scoped": "workspace_scoped", "workspace-scoped": "workspace_scoped", "\u5de5\u4f5c\u533a\u9650\u5b9a": "workspace_scoped",
+        "destructive": "destructive", "\u7834\u574f\u6027\u64cd\u4f5c": "destructive",
+    }
+    for detail in details:
+        key = label_map.get(str(detail.get("label") or "").strip().lower())
+        value = str(detail.get("content") or "").strip()
+        if key and key not in safety_metadata:
+            if key in {"read_only", "workspace_scoped", "destructive"}:
+                if value.lower() in {"true", "yes", "1"}:
+                    safety_metadata[key] = True
+                elif value.lower() in {"false", "no", "0"}:
+                    safety_metadata[key] = False
+            elif value:
+                safety_metadata[key] = value
+
     return {
-        "kind": "action_card",
-        "source": "card_154",
-        "card_url": card_url,
-        "title": title or "操作确认",
-        "warning": warning,
-        "footnote": footnote,
-        "details": details,
-        "options": options,
+        "kind": "action_card", "source": "card_154", "card_url": card_url,
+        "title": title or "\u64cd\u4f5c\u786e\u8ba4", "warning": warning, "footnote": footnote,
+        "details": details, "options": options, **safety_metadata,
     }
 
 
