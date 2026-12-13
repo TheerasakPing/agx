@@ -27,6 +27,7 @@ MODULES = (
     "__main__.py",
     "agx_cli.py",
     "chrome_cookie.py",
+    "ego_browser.py",
     "interactive_support.py",
     "mcp_http.py",
     "mcp_server.py",

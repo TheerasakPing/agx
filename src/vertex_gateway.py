@@ -1145,15 +1145,55 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         # 禁止向 stdout/stderr 打印默认日志，避免干扰 TUI 或结构化日志输出
         return
 
+    @staticmethod
+    def _allowed_origins() -> set[str]:
+        # Browser access is disabled unless the operator explicitly opts in.
+        raw = os.environ.get("AGX_VERTEX_GATEWAY_ALLOWED_ORIGINS", "")
+        return {item.strip().rstrip("/") for item in raw.split(",") if item.strip()}
+
+    def _validate_request_security(self, *, require_allowed_origin: bool = False) -> None:
+        raw_host = (self.headers.get("Host") or "").strip()
+        if not raw_host:
+            raise VertexApiError(400, "INVALID_ARGUMENT", "Missing Host header.")
+        try:
+            parsed_host = urllib.parse.urlsplit("//" + raw_host)
+            host_name = (parsed_host.hostname or "").lower()
+            host_port = parsed_host.port
+        except ValueError as exc:
+            raise VertexApiError(400, "INVALID_ARGUMENT", "Malformed Host header.") from exc
+
+        if parsed_host.username or parsed_host.password or parsed_host.path or parsed_host.query or parsed_host.fragment:
+            raise VertexApiError(400, "INVALID_ARGUMENT", "Malformed Host header.")
+
+        expected_port = int(self.server.server_port)
+        allowed_hosts = {"127.0.0.1", "localhost", "::1"}
+        bind_host = str(self.server.server_address[0]).strip().lower()
+        if bind_host not in {"0.0.0.0", "::", ""}:
+            allowed_hosts.add(bind_host)
+        configured_hosts = os.environ.get("AGX_VERTEX_GATEWAY_ALLOWED_HOSTS", "")
+        allowed_hosts.update(item.strip().lower() for item in configured_hosts.split(",") if item.strip())
+        if host_name not in allowed_hosts or host_port != expected_port:
+            raise VertexApiError(403, "PERMISSION_DENIED", "Host header is not allowed for this gateway.")
+
+        origin = (self.headers.get("Origin") or "").strip()
+        allowed_origins = self._allowed_origins()
+        if origin and origin.rstrip("/") not in allowed_origins:
+            raise VertexApiError(403, "PERMISSION_DENIED", "Browser Origin is not allowed by this gateway.")
+        if require_allowed_origin and (not origin or origin.rstrip("/") not in allowed_origins):
+            raise VertexApiError(403, "PERMISSION_DENIED", "CORS preflight requires an explicitly allowed Origin.")
+
     def _add_cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header(
-            "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, x-goog-api-key, x-goog-api-client, "
-            "x-goog-user-project, x-agx-effort, x-agx-transport, "
-            "x-agx-conversation-id",
-        )
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and origin.rstrip("/") in self._allowed_origins():
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization, x-goog-api-key, x-goog-api-client, "
+                "x-goog-user-project, x-agx-effort, x-agx-transport, "
+                "x-agx-conversation-id",
+            )
 
     def _has_unread_request_body(self) -> bool:
         if getattr(self, "_body_consumed", False):
@@ -1188,9 +1228,10 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         hdr_key = (self.headers.get("x-goog-api-key") or "").strip()
         if hdr_key:
             return hdr_key
-        q_keys = query_params.get("key")
-        if q_keys and q_keys[0].strip():
-            return q_keys[0].strip()
+        if os.environ.get("AGX_VERTEX_GATEWAY_ALLOW_QUERY_API_KEY", "").strip().lower() in {"1", "true", "yes", "on"}:
+            q_keys = query_params.get("key")
+            if q_keys and q_keys[0].strip():
+                return q_keys[0].strip()
         auth_hdr = (self.headers.get("Authorization") or "").strip()
         if auth_hdr.lower().startswith("bearer "):
             return auth_hdr[7:].strip()
@@ -1203,7 +1244,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 401,
                 "UNAUTHENTICATED",
                 "Request is missing or has an invalid API key. Pass a valid key via "
-                "'x-goog-api-key' header, '?key=' query parameter, or 'Authorization: Bearer <key>'.",
+                "'x-goog-api-key' header or 'Authorization: Bearer <key>'. Query-string keys are disabled by default.",
             )
 
     def _read_json_body(self) -> dict[str, Any]:
@@ -1256,6 +1297,11 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         return parsed
 
     def do_OPTIONS(self) -> None:  # noqa: N802
+        try:
+            self._validate_request_security(require_allowed_origin=True)
+        except VertexApiError as err:
+            self._send_error_obj(err)
+            return
         self.send_response(204)
         self._add_cors_headers()
         self.send_header("Content-Length", "0")
@@ -1282,6 +1328,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             self.server.active_requests += 1
 
         try:
+            self._validate_request_security()
             cfg = self.server.runtime_store.get_config()
             if route is None:
                 raise VertexApiError(
@@ -1458,6 +1505,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             or str(cfg.get("transport") or "")
             or None
         )
+        if state.get("auth_provider") == "ego-browser":
+            transport = "http"
         if transport is not None and transport not in ("http", "webchannel"):
             raise VertexApiError(
                 400,

@@ -729,7 +729,7 @@ def fetch_account_conversations(
     auth_expired = False
     if not _retried and (rpc_error or (not convs and not page_token)):
         need_chrome_recover = False
-        if not cookie_str or http_status in ("401", "403") or rpc_error:
+        if (not cookie_str and state.get("auth_provider") != "ego-browser") or http_status in ("401", "403") or rpc_error:
             need_chrome_recover = True
         else:
             # MaZiqc 在 Cookie 过期退化为访客态时可能返回 HTTP 200 + 空数组；在线核验一次真实登录态以区分"真新号 0 记录"与"Cookie 已过期"

@@ -3594,7 +3594,7 @@ def run_tui(args: argparse.Namespace) -> int:
     pal = ga.get_palette(args)
     cookie_str = ga.load_cookie()
     state = ga.load_state()
-    if (not cookie_str or not state.get("logged_in")) and not getattr(args, "allow_unauth", False) and sys.stdin.isatty():
+    if (not cookie_str or not state.get("logged_in")) and state.get("auth_provider") != "ego-browser" and not getattr(args, "allow_unauth", False) and sys.stdin.isatty():
         try:
             import chrome_cookie as _cc
 
@@ -3606,7 +3606,7 @@ def run_tui(args: argparse.Namespace) -> int:
             pass
 
     if getattr(args, "auto_sync", False) or not state.get("synced_at"):
-        if cookie_str or getattr(args, "allow_unauth", False):
+        if cookie_str or state.get("auth_provider") == "ego-browser" or getattr(args, "allow_unauth", False):
             state = ga.perform_sync(allow_unauth=bool(getattr(args, "allow_unauth", False)), palette=pal)
             print("")
 
