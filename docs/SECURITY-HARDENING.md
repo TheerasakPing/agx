@@ -68,3 +68,49 @@ browser cookie databases, does not export cookies, and rejects non-Gemini reques
 origins and cross-origin redirects. Temporary bridge payloads are private files
 under AGX_HOME and are removed after each request. The provider uses the HTTP
 transport only; WebChannel/SAPISID signing is intentionally not emulated.
+
+## MCP Agent-mode and interaction safeguards
+
+Janus is disabled at the MCP boundary until AGX can mediate every built-in
+Agent tool invocation. The guard resolves the effective mode from the request
+and saved AGX defaults, rejects Janus before task creation, and repeats the
+check before every continuation. A safe effective mode is pinned into each
+task round so a saved default cannot silently re-enable Janus. The MCP tool
+schemas expose only remy and vesper. This restriction is scoped to MCP; it
+does not claim to sandbox or intercept Gemini's internal tools in other
+clients or direct CLI use.
+
+MCP task results classify a final assistant question as a clarification
+request and expose it as an interactive prompt that can be answered with
+agx_task_reply(prompt=...). An empty successful transport payload with no
+interactive prompt is not reported as completed; it is classified as failed
+rather than inventing a question or falsely claiming success. Native Gemini
+151 questionnaires and 154 approval cards retain their structured handling.
+
+Regression coverage includes explicit and saved-default Janus rejection,
+safe-mode overrides, invalid modes, natural-language clarification handling,
+empty-response handling, and ordinary completed responses. These unit tests
+verify AGX's MCP boundary; they do not prove interception of Gemini's internal
+Janus tools, which remains disabled pending a separately verified design.
+
+### Trusted 154 approval via MCP Elicitation
+
+For stdio clients that explicitly advertise MCP form elicitation using
+protocol 2025-11-25 or 2025-06-18, AGX sends an \`elicitation/create\` request to the Host.
+The prompt contains the action-card title, warning, command/details, and
+footnote; common credential fields are redacted before display. The Host
+returns an explicit accept/decline/cancel response.
+
+Allow is accepted only when the Host returns \`action=accept\` with
+\`decision=allow\`. AGX then creates an in-memory, one-use grant bound to the
+task ID and SHA-256 fingerprint of the exact action card. The task-reply
+handler consumes that grant before continuing. A caller-supplied
+`user_confirmed=true` or injected grant token is ignored. Deny and decline
+map to the card's actual Deny option. Cancel, disconnect, malformed response,
+missing capability, or changed card fail closed without executing the action.
+
+The feature is restricted to interactive stdio MCP. HTTP MCP remains fail
+closed for Allow because this implementation does not yet have a server-
+initiated elicitation response channel for that transport. Janus remains
+disabled at the MCP boundary; native approval does not by itself intercept
+Janus internal tool invocations.

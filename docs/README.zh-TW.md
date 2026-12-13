@@ -52,7 +52,7 @@
 ```markdown
 遇到深度架構推演、獨立程式碼審查或長耗時調研時：
 1. 呼叫 `define_subagent(Name="carbon-web", EnableMCPTools=True, ...)` 定義具備 MCP 權限的子代理；
-2. 呼叫 `invoke_subagent(TypeName="carbon-web", Model="flash", ...)`，用 `agx_task_start` 非同步派發給網頁版 4 Carbon 並以 `agx_task_status` 輪詢（若回傳 `needs_approval`，先請使用者確認再呼叫 `agx_task_reply(user_confirmed=True)`）。
+2. 呼叫 `invoke_subagent(TypeName="carbon-web", Model="flash", ...)`，用 `agx_task_start` 非同步派發給網頁版 4 Carbon 並以 `agx_task_status` 輪詢（若回傳 `needs_approval`，先請使用者確認再呼叫 `agx_task_reply(action_choice="Deny")`）。
 ```
 
 <img src="../assets/tailscale.svg" width="16" height="16" align="absmiddle" /> **Tailscale Funnel 公網加固 HTTPS MCP（4 行指令）**

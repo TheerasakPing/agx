@@ -52,7 +52,7 @@ Google アカウントには IDE/CLI 枠（Antigravity / API）とは別に、�
 ```markdown
 高度な設計推論・独立コードレビュー・長時間調査では：
 1. `define_subagent(Name="carbon-web", EnableMCPTools=True, ...)` で MCP 有効なサブエージェントを定義する。
-2. `invoke_subagent(TypeName="carbon-web", Model="flash", ...)` で起動し、`agx_task_start` と `agx_task_status` で Web 版 4 Carbon に非同期実行させる（`needs_approval` 時は必ずユーザー確認後に `agx_task_reply(user_confirmed=True)` を呼ぶ）。
+2. `invoke_subagent(TypeName="carbon-web", Model="flash", ...)` で起動し、`agx_task_start` と `agx_task_status` で Web 版 4 Carbon に非同期実行させる（`needs_approval` 時は必ずユーザー確認後に `agx_task_reply(action_choice="Deny")` を呼ぶ）。
 ```
 
 <img src="../assets/tailscale.svg" width="16" height="16" align="absmiddle" /> **Tailscale Funnel 公開強化型 HTTPS MCP（4 コマンド）**

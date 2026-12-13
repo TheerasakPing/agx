@@ -52,7 +52,7 @@ Your Google account has **two separate quota pools**: your IDE/CLI quota (Antigr
 ```markdown
 For deep architecture analysis, second-opinion code reviews, or long research tasks:
 1. Define a subagent with `define_subagent(Name="carbon-web", EnableMCPTools=True, ...)`.
-2. Invoke it with `invoke_subagent(TypeName="carbon-web", Model="flash", ...)` to dispatch the task asynchronously via `agx_task_start` and poll `agx_task_status` (if status is `needs_approval`, ask the user before calling `agx_task_reply(user_confirmed=True)`).
+2. Invoke it with `invoke_subagent(TypeName="carbon-web", Model="flash", ...)` to dispatch the task asynchronously via `agx_task_start` and poll `agx_task_status` (if status is `needs_approval`, call `agx_task_reply` with the Allow option to trigger Antigravity native form approval; AGX accepts only the Host one-time response, never caller-supplied flags).
 ```
 
 <img src="assets/tailscale.svg" width="16" height="16" align="absmiddle" /> **Public HTTPS MCP via Tailscale Funnel (4 Commands)**
@@ -110,4 +110,4 @@ see [docs/ANTIGRAVITY-INTEGRATION.md](docs/ANTIGRAVITY-INTEGRATION.md).
 | **192-bit Stealth Path** | Unmatched paths return zero-body `404` with scrubbed `Server` headers (invisible to CT scanners) |
 | **HMAC Scoped TTL Tokens** | `agt1` tokens auto-expire, bind to `readonly` or client `CIDR`, support `revoke <jti>`, and ban master keys in URLs |
 | **Fail2Ban & Origin Guard** | 5 failures ban IP for 15m; cross-origin browser `Origin` headers blocked (`403`) against CSRF / DNS rebinding |
-| **No Arbitrary Shell & `0600`** | Zero local shell execution tools, no `@file` expansion in MCP, human `user_confirmed: true` gate on `154` cards, 60m idle auto-stop, and `0600` storage in `~/.config/agx/` |
+| **No Arbitrary Shell & `0600`** | Zero local shell execution tools, no `@file` expansion in MCP, native Antigravity MCP form approval for `154` cards with one-time Host-bound grants, caller flags ignored, 60m idle auto-stop, and `0600` storage in `~/.config/agx/` |

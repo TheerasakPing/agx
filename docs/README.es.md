@@ -52,7 +52,7 @@ Tu cuenta Google tiene **dos cuotas independientes**: la de IDE/CLI (Antigravity
 ```markdown
 Para análisis profundo de arquitectura, auditoría de código o investigación extensa:
 1. Define un subagente con `define_subagent(Name="carbon-web", EnableMCPTools=True, ...)`.
-2. Invócalo con `invoke_subagent(TypeName="carbon-web", Model="flash", ...)` usando `agx_task_start` y `agx_task_status` (si devuelve `needs_approval`, pide confirmación al usuario antes de `agx_task_reply(user_confirmed=True)`).
+2. Invócalo con `invoke_subagent(TypeName="carbon-web", Model="flash", ...)` usando `agx_task_start` y `agx_task_status` (si devuelve `needs_approval`, pide confirmación al usuario antes de `agx_task_reply(action_choice="Deny")`).
 ```
 
 <img src="../assets/tailscale.svg" width="16" height="16" align="absmiddle" /> **MCP HTTPS blindado con Tailscale Funnel (4 comandos)**
