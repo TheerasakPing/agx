@@ -277,14 +277,9 @@ def _parse_card_154(payload: Any, card_url: str = "") -> dict[str, Any] | None:
                 {"label": "Deny", "value": "Deny", "role": "secondary", "done_label": "Denied"},
             ]
     return {
-        "kind": "action_card",
-        "source": "card_154",
-        "card_url": card_url,
-        "title": title or "操作确认",
-        "warning": warning,
-        "footnote": footnote,
-        "details": details,
-        "options": options,
+        "kind": "action_card", "source": "card_154", "card_url": card_url,
+        "title": title or "\u64cd\u4f5c\u786e\u8ba4", "warning": warning, "footnote": footnote,
+        "details": details, "options": options, **safety_metadata,
     }
 
 
