@@ -64,7 +64,7 @@ agx config                                       # 可选：自定义代理 (net
 ```markdown
 遇到深度架构推演、跨文件独立代码评审或长耗时调研时：
 1. 调用 `define_subagent(Name="carbon-web", EnableMCPTools=True, ...)` 定义具备 MCP 权限的子代理；
-2. 调用 `invoke_subagent(TypeName="carbon-web", Model="flash", ...)`，在子代理内用 `agx_task_start` 异步派发给网页版 4 Carbon 执行并用 `agx_task_status` 轮询结果（若返回 `needs_approval`，必须先请用户确认再调 `agx_task_reply(user_confirmed=True)`）。
+2. 调用 `invoke_subagent(TypeName="carbon-web", Model="flash", ...)`，在子代理内用 `agx_task_start` 异步派发给网页版 4 Carbon 执行并用 `agx_task_status` 轮询结果（若返回 `needs_approval`，必须先请用户确认再调 `agx_task_reply(action_choice="Deny")`）。
 ```
 
 <img src="../assets/tailscale.svg" width="16" height="16" align="absmiddle" /> **Tailscale Funnel 公网加固 HTTPS MCP（4 行命令）**

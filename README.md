@@ -64,7 +64,7 @@ Type `/gemini-web` in any chat input box and pick directly from the dropdown men
 ```markdown
 For deep architecture analysis, second-opinion code reviews, or long research tasks:
 1. Define a subagent with `define_subagent(Name="carbon-web", EnableMCPTools=True, ...)`.
-2. Invoke it with `invoke_subagent(TypeName="carbon-web", Model="flash", ...)` to dispatch the task asynchronously via `agx_task_start` and poll `agx_task_status` (if status is `needs_approval`, ask the user before calling `agx_task_reply(user_confirmed=True)`).
+2. Invoke it with `invoke_subagent(TypeName="carbon-web", Model="flash", ...)` to dispatch the task asynchronously via `agx_task_start` and poll `agx_task_status` (if status is `needs_approval`, call `agx_task_reply` with the Allow option to trigger Antigravity native form approval; AGX accepts only the Host one-time response, never caller-supplied flags).
 ```
 
 <img src="assets/tailscale.svg" width="16" height="16" align="absmiddle" /> **Public HTTPS MCP via Tailscale Funnel (4 Commands)**

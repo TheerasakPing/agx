@@ -52,7 +52,7 @@ Votre compte Google dispose de **deux quotas distincts** : le quota IDE/CLI (Ant
 ```markdown
 Pour l'analyse d'architecture complexe, la revue de code indépendante ou la recherche longue :
 1. Définis un sous-agent avec `define_subagent(Name="carbon-web", EnableMCPTools=True, ...)`.
-2. Invoque-le via `invoke_subagent(TypeName="carbon-web", Model="flash", ...)` pour lancer la tâche avec `agx_task_start` et suivre `agx_task_status` (en cas de `needs_approval`, demande confirmation avant `agx_task_reply(user_confirmed=True)`).
+2. Invoque-le via `invoke_subagent(TypeName="carbon-web", Model="flash", ...)` pour lancer la tâche avec `agx_task_start` et suivre `agx_task_status` (en cas de `needs_approval`, demande confirmation avant `agx_task_reply(action_choice="Deny")`).
 ```
 
 <img src="../assets/tailscale.svg" width="16" height="16" align="absmiddle" /> **MCP HTTPS durci via Tailscale Funnel (4 commandes)**

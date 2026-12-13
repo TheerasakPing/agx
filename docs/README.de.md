@@ -52,7 +52,7 @@ Ihr Google-Konto besitzt **zwei getrennte Kontingent-Pools**: das IDE/CLI-Kontin
 ```markdown
 Für tiefe Architekturanalysen, unabhängige Code-Reviews oder lange Recherchen:
 1. Definiere einen Subagent per `define_subagent(Name="carbon-web", EnableMCPTools=True, ...)`.
-2. Starte ihn mit `invoke_subagent(TypeName="carbon-web", Model="flash", ...)` und delegiere asynchron über `agx_task_start` sowie `agx_task_status` (bei `needs_approval` vor `agx_task_reply(user_confirmed=True)` den Nutzer fragen).
+2. Starte ihn mit `invoke_subagent(TypeName="carbon-web", Model="flash", ...)` und delegiere asynchron über `agx_task_start` sowie `agx_task_status` (bei `needs_approval` vor `agx_task_reply(action_choice="Deny")` den Nutzer fragen).
 ```
 
 <img src="../assets/tailscale.svg" width="16" height="16" align="absmiddle" /> **Gehärtetes HTTPS-MCP via Tailscale Funnel (4 Befehle)**

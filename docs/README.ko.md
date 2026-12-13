@@ -52,7 +52,7 @@ Google 계정은 IDE/CLI 쿼터(Antigravity / API)와 별개로 독립된 **Gemi
 ```markdown
 심층 아키텍처 분석, 교차 코드 리뷰 또는 장시간 리서치 작업 시:
 1. `define_subagent(Name="carbon-web", EnableMCPTools=True, ...)`로 MCP 도구가 활성화된 서브에이전트를 정의합니다.
-2. `invoke_subagent(TypeName="carbon-web", Model="flash", ...)`로 호출하여 `agx_task_start` 및 `agx_task_status`를 통해 웹 4 Carbon에 비동기 위임합니다(`needs_approval` 상태면 사용자 확인 후 `agx_task_reply(user_confirmed=True)` 호출).
+2. `invoke_subagent(TypeName="carbon-web", Model="flash", ...)`로 호출하여 `agx_task_start` 및 `agx_task_status`를 통해 웹 4 Carbon에 비동기 위임합니다(`needs_approval` 상태면 사용자 확인 후 `agx_task_reply(action_choice="Deny")` 호출).
 ```
 
 <img src="../assets/tailscale.svg" width="16" height="16" align="absmiddle" /> **Tailscale Funnel 공인 보안 HTTPS MCP (4줄 명령)**

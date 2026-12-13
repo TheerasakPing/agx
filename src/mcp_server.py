@@ -8,7 +8,7 @@
   每个异步任务均写入 0600 持久化账本并使用独立脱离会话（start_new_session=True）子进程执行，
   单次 stdio 进程退出后，后台 Worker 仍可稳定跑完长程 Carbon Deep Think 任务。
 - 安全门禁：遇到 154 高危操作确认卡时任务强制进入 `needs_approval`，必须显式传
-  `user_confirmed=true` 才允许提交决定，严禁 MCP 层静默代签。
+  `Allow requires a one-time approval returned by the Antigravity Host form` 才允许提交决定，严禁 MCP 层静默代签。
 - 本地文件隔离契约：MCP 层严格不解析、不自动内联提示词中的 `@file` 本地路径，
   防止远端网页内容通过间接提示词注入诱导读取本地源码外传。
 """
@@ -29,6 +29,7 @@ import signal
 import subprocess
 import sys
 import time
+import threading
 import traceback
 import uuid
 from contextlib import contextmanager
@@ -39,10 +40,11 @@ import account_pool as ap
 import agx_cli as ga
 import i18n
 import interactive_support as isup
+import auto_mode as agx_auto
 
 SERVER_NAME = "agx-mcp"
 SERVER_VERSION = "1.0.0"
-SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 TASK_ID_RE = re.compile(r"^[a-z0-9_-]{8,64}$")
 TASK_TTL_SECONDS = 7 * 86400
@@ -60,6 +62,246 @@ _SENSITIVE_TEXT_RE = re.compile(
 
 def _utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _guard_mcp_feature_mode(feature_mode: str | None, state: dict[str, Any] | None = None) -> str:
+    """Resolve the effective MCP Agent mode and fail closed for unmediated Janus actions."""
+    current_state = state if isinstance(state, dict) else ga.load_state()
+    defaults = ga.get_effective_defaults(current_state)
+    effective = str(feature_mode or defaults.get("feature_mode") or "remy").strip().lower()
+    if effective == "janus":
+        raise PermissionError(
+            "AGX MCP safety policy: Janus is disabled because its built-in tool execution "
+            "can bypass the MCP approval gate. Use remy or vesper until action interception "
+            "and end-to-end approval enforcement are implemented."
+        )
+    if effective not in ga.FEATURE_MODE_MAP:
+        raise ValueError(f"Unsupported feature_mode: {effective}")
+    return effective
+
+
+
+_CLIENT_ELICITATION_FORM = False
+_APPROVAL_GRANTS: dict[str, tuple[str, str]] = {}
+_APPROVAL_GRANTS_LOCK = threading.Lock()
+
+
+def _approval_card_fingerprint(action_card: dict[str, Any]) -> str:
+    wire = json.dumps(action_card, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(wire.encode("utf-8")).hexdigest()
+
+
+def _approval_choice_kind(action_card: dict[str, Any] | None, choice: str) -> str | None:
+    if not isinstance(action_card, dict):
+        return None
+    options = [o for o in (action_card.get("options") or []) if isinstance(o, dict)]
+    matched = [
+        option for option in options
+        if choice in {str(option.get("value") or "").strip(), str(option.get("label") or "").strip()}
+    ]
+    if not matched:
+        return None
+
+    candidates = [choice]
+    for option in matched:
+        candidates.extend((str(option.get("label") or ""), str(option.get("value") or "")))
+    texts = [item.casefold().strip() for item in candidates if item]
+    deny_localized = ("ไม่อนุญาต", "ปฏิเสธ", "ยกเลิก", "不允许", "拒绝", "取消")
+    allow_localized = ("อนุญาต", "ยอมรับ", "ดำเนินการ", "อนุมัติ", "ตกลง", "允许", "批准", "继续")
+    deny_pattern = r"\b(?:deny|reject|cancel|don't allow|do not allow|not now|no|nope)\b"
+    allow_pattern = r"\b(?:allow|approve|accept|proceed|run|execute|yes)\b"
+    if any(re.search(deny_pattern, value) for value in texts):
+        return "deny"
+    if any(any(marker in value for marker in deny_localized) for value in texts):
+        return "deny"
+    if any(re.search(allow_pattern, value) for value in texts):
+        return "allow"
+    if any(any(marker in value for marker in allow_localized) for value in texts):
+        return "allow"
+    return None
+
+
+def _validate_mcp_approval_reply(
+    action_card: dict[str, Any] | None, choice: str, *, trusted_approval: bool = False,
+) -> str:
+    if not isinstance(action_card, dict):
+        raise PermissionError("Approval card is missing; refusing to continue the gated action.")
+    kind = _approval_choice_kind(action_card, choice)
+    if kind is None:
+        raise ValueError("Approval choice does not match a recognized action-card option.")
+    if kind == "deny":
+        return choice
+    if kind == "allow" and trusted_approval:
+        return choice
+    raise PermissionError(
+        "Allow requires a one-time approval returned by the connected MCP Host UI; "
+        "caller-supplied flags and tokens cannot authorize this action."
+    )
+
+
+def _issue_approval_grant(task_id: str, action_card: dict[str, Any]) -> str:
+    token = uuid.uuid4().hex
+    with _APPROVAL_GRANTS_LOCK:
+        _APPROVAL_GRANTS[token] = (task_id, _approval_card_fingerprint(action_card))
+    return token
+
+
+def _consume_approval_grant(task_id: str, action_card: dict[str, Any], token: str) -> bool:
+    if not token:
+        return False
+    with _APPROVAL_GRANTS_LOCK:
+        bound = _APPROVAL_GRANTS.pop(token, None)
+    return bound == (task_id, _approval_card_fingerprint(action_card))
+
+
+def _pending_approval_card(task_id: str) -> tuple[str, dict[str, Any] | None]:
+    with _task_flock(task_id):
+        task = _read_task_unlocked(task_id)
+        if task is None:
+            raise ValueError("Approval task was not found.")
+        prompts = task.get("interactive_prompts") or []
+        card = next((p for p in prompts if p.get("kind") == "action_card"), None)
+        return str(task.get("status") or ""), card
+
+
+def _deny_option_value(action_card: dict[str, Any]) -> str:
+    for option in action_card.get("options") or []:
+        if not isinstance(option, dict):
+            continue
+        value = str(option.get("value") or option.get("label") or "").strip()
+        if value and _approval_choice_kind(action_card, value) == "deny":
+            return value
+    raise PermissionError("The action card has no recognizable Deny option; refusing safely.")
+
+
+def _approval_message(task_id: str, action_card: dict[str, Any]) -> str:
+    lines = [
+        "AGX is requesting your explicit approval for a pending action.",
+        f"Task: {task_id}",
+        f"Action: {action_card.get('title') or 'Action card'}",
+    ]
+    for label, key in (("Warning", "warning"), ("Details", "details"), ("Additional note", "footnote")):
+        value = action_card.get(key)
+        if key == "details" and isinstance(value, list):
+            rendered = [
+                f"- {item.get('label') or 'Detail'}: {item.get('content') or ''}"
+                for item in value if isinstance(item, dict)
+            ]
+            value = "\n".join(rendered)
+        if value:
+            lines.append(f"{label}: {value}")
+    lines.append("Review the exact operation above. Allow proceeds with this action; Deny rejects it.")
+    message = "\n".join(lines)
+    message = re.sub(
+        r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|cookie)\b\s*[:=]\s*\S+",
+        r"\1=[REDACTED]",
+        message,
+    )
+    message = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [REDACTED]", message)
+    return _redact_diagnostic(message)[:8000]
+
+
+def _request_client_approval(task_id: str, action_card: dict[str, Any]) -> str:
+    if not _CLIENT_ELICITATION_FORM:
+        raise PermissionError(
+            "This MCP Host did not advertise form elicitation. Allow is unavailable; "
+            "the action remains pending and no operation was executed."
+        )
+    request_id = f"agx-approval-{uuid.uuid4().hex}"
+    _emit_jsonrpc({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "message": _approval_message(task_id, action_card),
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "decision": {
+                        "type": "string",
+                        "title": "Approval decision",
+                        "description": "Choose whether AGX may proceed with the exact action shown above.",
+                        "enum": ["allow", "deny"],
+                        "enumNames": ["Allow this action", "Deny this action"],
+                    }
+                },
+                "required": ["decision"],
+            },
+        },
+    })
+    while True:
+        raw_line = sys.stdin.readline()
+        if not raw_line:
+            raise PermissionError("MCP Host disconnected before returning an approval decision.")
+        try:
+            incoming = json.loads(raw_line.lstrip("\ufeff").strip())
+        except json.JSONDecodeError:
+            continue
+        messages = incoming if isinstance(incoming, list) else [incoming]
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            if message.get("id") == request_id and "method" not in message:
+                if message.get("error"):
+                    raise PermissionError("MCP Host rejected the approval request.")
+                result = message.get("result") or {}
+                action = result.get("action")
+                if action == "decline":
+                    return "deny"
+                if action == "cancel":
+                    return "cancel"
+                if action == "accept":
+                    decision = str((result.get("content") or {}).get("decision") or "").lower()
+                    if decision in ("allow", "deny"):
+                        return decision
+                raise PermissionError("MCP Host returned an invalid approval response.")
+            if message.get("method") == "notifications/cancelled":
+                cancelled_id = (message.get("params") or {}).get("requestId")
+                if cancelled_id == request_id:
+                    return "cancel"
+            if message.get("method") and message.get("id") is not None:
+                if message.get("method") == "tools/call":
+                    _emit_jsonrpc({
+                        "jsonrpc": "2.0", "id": message.get("id"),
+                        "error": {"code": -32002, "message": "Approval is pending; retry after the user responds."},
+                    })
+                    continue
+                response = _handle_jsonrpc_message(message, transport="stdio")
+                if response is not None:
+                    _emit_jsonrpc(response)
+
+
+def _prepare_stdio_approval_args(
+    tool_name: str, tool_args: dict[str, Any], *, transport: str,
+) -> dict[str, Any]:
+    prepared = dict(tool_args)
+    # Never trust an approval token supplied as a tool argument.
+    prepared.pop("_mcp_approval_grant", None)
+    if tool_name != "agx_task_reply":
+        return prepared
+    task_id = _validate_task_id(str(prepared.get("task_id") or ""))
+    status, card = _pending_approval_card(task_id)
+    if status != "needs_approval" or not isinstance(card, dict):
+        return prepared
+    choice = str(prepared.get("action_choice") or prepared.get("prompt") or "").strip()
+    if _approval_choice_kind(card, choice) != "allow":
+        return prepared
+    auto_decision = agx_auto.evaluate_auto_approval(card, ga.BASE_DIR)
+    if auto_decision.get("allow"):
+        prepared["_mcp_approval_grant"] = _issue_approval_grant(task_id, card)
+        agx_auto.audit_event(ga.BASE_DIR, "auto_allow", task_id, auto_decision.get("reason", "policy_match"))
+        return prepared
+    if transport != "stdio":
+        raise PermissionError("Trusted approval is available only through an interactive stdio MCP Host.")
+    decision = _request_client_approval(task_id, card)
+    if decision == "cancel":
+        raise PermissionError("Approval was cancelled; the action remains pending and was not executed.")
+    if decision == "deny":
+        prepared["action_choice"] = _deny_option_value(card)
+        return prepared
+    prepared["_mcp_approval_grant"] = _issue_approval_grant(task_id, card)
+    return prepared
 
 
 def _redact_diagnostic(text: str) -> str:
@@ -502,15 +744,33 @@ def _spawn_detached_worker(task_id: str, worker_token: str) -> int:
         os.close(log_fd)
 
 
-def _derive_terminal_status(ok: bool, prompts: list[dict[str, Any]], cancelled: bool) -> str:
+def _extract_clarification_prompt(text: str) -> dict[str, Any] | None:
+    """Expose a genuine final assistant question as a resumable MCP input request."""
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    question = lines[-1]
+    if not question.endswith("?") or len(question) > 1200:
+        return None
+    return {
+        "kind": "clarification",
+        "title": "Waiting for your input",
+        "question": question,
+        "options": [],
+    }
+
+
+def _derive_terminal_status(ok: bool, prompts: list[dict[str, Any]], cancelled: bool, assistant_text: str = "") -> str:
     if cancelled:
         return "cancelled"
     if not ok:
         return "failed"
     if any(p.get("kind") == "action_card" for p in prompts):
         return "needs_approval"
-    if any(p.get("kind") == "questionnaire" for p in prompts):
+    if any(p.get("kind") in ("questionnaire", "clarification") for p in prompts):
         return "needs_input"
+    if not str(assistant_text or "").strip():
+        return "failed"
     return "completed"
 
 
@@ -650,10 +910,15 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
             cancel_event=cancel_event,
         )
         summary = result.get("summary") or {}
+        raw_ans = str(summary.get("text") or "")
         prompts = list(summary.get("interactive_prompts") or [])
+        if not any(p.get("kind") in ("questionnaire", "action_card", "clarification") for p in prompts):
+            clarification = _extract_clarification_prompt(raw_ans)
+            if clarification:
+                prompts.append(clarification)
         cancelled = bool(result.get("cancelled") or cancel_event.is_set())
         ok = bool(result.get("ok")) and not cancelled
-        final_status = _derive_terminal_status(ok, prompts, cancelled)
+        final_status = _derive_terminal_status(ok, prompts, cancelled, raw_ans)
 
         err_list: list[str] = []
         for e in summary.get("errors") or []:
@@ -664,12 +929,13 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                 err_list.append(f"code={cs} {msg}{hint}")
             else:
                 err_list.append(_redact_diagnostic(str(e)))
+        if final_status == "failed" and ok and not raw_ans.strip() and not err_list:
+            err_list.append("Gemini returned an empty response without an interactive prompt; task is not marked completed.")
         if result.get("timed_out"):
             err_list.append(i18n.tr(f"流式请求达到 {int(req_cfg.get('timeout') or ga._get_effective_stream_timeout())}s 超时限制。"))
         if not ok and not cancelled and not err_list:
             err_list.append(_redact_diagnostic(str(result.get("stderr_text") or result.get("raw_preview") or i18n.tr("未知错误"))[:300]))
 
-        raw_ans = str(summary.get("text") or "")
         disp_ans = str(summary.get("display_text") if summary.get("display_text") is not None else raw_ans)
         code_blocks = ga.extract_code_blocks(raw_ans)
         rendered_svgs_meta: list[dict[str, Any]] = []
@@ -809,12 +1075,17 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
         if status == "needs_approval":
             view["next_action"] = i18n.tr(
                 "云端沙盒弹出了 154 操作确认卡片。请先向终端用户完整展示 interactive_prompts 中的警告与命令详情，"
-                "获得用户明确指示后再调用 agx_task_reply(task_id=..., action_choice=..., user_confirmed=true)。"
+                "获得用户明确指示后再调用 agx_task_reply(task_id=..., action_choice=..., Allow requires a one-time approval returned by the Antigravity Host form)。"
             )
         elif status == "needs_input":
             view["next_action"] = i18n.tr(
                 "服务端弹出了 151 选择题问卷。请调用 agx_task_reply(task_id=..., questionnaire_answers=[...]) 提交答案继续。"
             )
+    if status == "needs_input" and any(p.get("kind") == "clarification" for p in (task.get("interactive_prompts") or [])):
+        view["next_action"] = (
+            "Show the clarification question to the user, wait for their answer, then call "
+            "agx_task_reply(task_id=..., prompt=...)."
+        )
     return view
 
 
@@ -1061,7 +1332,7 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
             "model": model_arg,
             "effort": effort_arg,
             "transport": transport_arg,
-            "feature_mode": feature_arg,
+            "feature_mode": effective_feature_mode,
             "timeout": timeout_s,
         },
         "rounds": [],
@@ -1140,6 +1411,9 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
                     )
                 )
             choice = str(args.get("action_choice") or args.get("prompt") or "").strip()
+            approval_grant = str(args.pop("_mcp_approval_grant", "") or "")
+            trusted_approval = _consume_approval_grant(tid, action_card, approval_grant)
+            _validate_mcp_approval_reply(action_card, choice, trusted_approval=trusted_approval)
             if not choice:
                 raise ValueError(i18n.tr("请提供 `action_choice`（例如卡片中的 '允许' 或 '不允许'）。"))
             if action_card:
@@ -1762,15 +2036,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agx_task_reply",
-        "description": "对已有任务续发下一轮消息、提交 151 选择题答案或经用户确认后响应 154 操作确认卡（154 确认卡强制要求 user_confirmed=true）。",
+        "description": "Continue a task or submit 151 questionnaire answers. For a 154 action card, submit its Allow option to trigger Antigravity native MCP form approval; AGX waits for the Host response. Deny/Cancel never executes the action. Caller-supplied confirmation flags are ignored.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task_id": {"type": "string", "description": "必填：目标任务 ID"},
                 "prompt": {"type": "string", "description": "常规续聊文本"},
                 "questionnaire_answers": {"type": "array", "items": {"type": "string"}, "description": "回答 151 多题选择问卷的有序答案数组"},
-                "action_choice": {"type": "string", "description": "响应 154 操作确认卡的按钮文本（如 '允许' 或 '不允许'）"},
-                "user_confirmed": {"type": "boolean", "default": False, "description": "154 安全确认门禁：仅在已向终端用户展示完整风险并获明确同意后才可设为 true"},
+                "action_choice": {"type": "string", "description": "154 卡片选择 Allow 会触发 Antigravity 原生人工确认表单；只有 Host 返回 accept 才继续。Deny/Cancel 不会执行操作。"},
+                "user_confirmed": {"type": "boolean", "default": False, "description": "Deprecated compatibility field. Ignored for authorization; only a one-time Host elicitation response can approve Allow."},
                 "elicitation_index": {"type": "integer", "minimum": 1, "description": "按 1-based 编号选中推荐追问选项"},
                 "model": {"type": "string", "description": "可选：续聊时热切换模型代号（carbon / neon / hydrogen / auto）"},
                 "effort": {"type": "string", "description": "可选：续聊时覆盖思考强度（auto / low / medium / high / max）"},
@@ -1891,7 +2165,9 @@ def _emit_jsonrpc(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> dict[str, Any] | None:
+def _handle_jsonrpc_message(
+    msg: dict[str, Any], *, readonly: bool = False, transport: str = "http",
+) -> dict[str, Any] | None:
     msg_id = msg.get("id")
     method = str(msg.get("method") or "")
     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
@@ -1901,7 +2177,35 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
         return None
 
     if method == "initialize":
+        global _CLIENT_ELICITATION_FORM
         client_ver = str(params.get("protocolVersion") or "").strip()
+        client_capabilities = params.get("capabilities") if isinstance(params.get("capabilities"), dict) else {}
+        elicitation_capability = client_capabilities.get("elicitation")
+        elicitation_declared = isinstance(elicitation_capability, dict)
+        elicitation_form = (
+            elicitation_declared
+            and (not elicitation_capability or isinstance(elicitation_capability.get("form"), dict))
+        )
+        _CLIENT_ELICITATION_FORM = elicitation_form and client_ver in ("2025-11-25", "2025-06-18")
+        if transport == "stdio":
+            try:
+                ga.BASE_DIR.mkdir(parents=True, exist_ok=True)
+                runtime_status = {
+                    "client_name": str((params.get("clientInfo") or {}).get("name") or "")[:100],
+                    "protocol_version": client_ver,
+                    "elicitation_declared": elicitation_declared,
+                    "elicitation_form": elicitation_form,
+                    "form_elicitation": _CLIENT_ELICITATION_FORM,
+                    "capability_keys": sorted(str(key) for key in elicitation_capability) if elicitation_declared else [],
+                    "updated_at": _utc_now_iso(),
+                }
+                status_path = ga.BASE_DIR / "mcp_host_capabilities.json"
+                temp_path = status_path.with_name(f"{status_path.name}.{os.getpid()}.tmp")
+                temp_path.write_text(json.dumps(runtime_status, ensure_ascii=False), encoding="utf-8")
+                os.chmod(temp_path, 0o600)
+                temp_path.replace(status_path)
+            except OSError:
+                pass
         chosen_ver = client_ver if client_ver in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
         mode_note = i18n.tr("（当前会话受限于 readonly 只读安全策略）") if readonly else ""
         return {
@@ -1914,7 +2218,7 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
                 "instructions": i18n.tr(
                     f"通过 agx MCP 调用本机已登录的 Gemini 网页版 Agent/云端容器{mode_note}。"
                     "长任务请用 agx_task_start + agx_task_status 异步轮询；"
-                    "若状态返回 needs_approval（154 操作确认卡），必须先向用户展示风险与命令原文并取得同意后再调 agx_task_reply(user_confirmed=true)。"
+                    "若状态返回 needs_approval（154 操作确认卡），必须先向用户展示风险与命令原文并取得同意后再调 agx_task_reply(Allow triggers native Host form approval; only explicit Host accept authorizes Allow)。"
                 ),
             },
         }
@@ -2038,11 +2342,11 @@ def serve_stdio() -> int:
         if isinstance(msg, list):
             for item in msg:
                 if isinstance(item, dict):
-                    resp = _handle_jsonrpc_message(item)
+                    resp = _handle_jsonrpc_message(item, transport="stdio")
                     if resp is not None:
                         _emit_jsonrpc(resp)
         elif isinstance(msg, dict):
-            resp = _handle_jsonrpc_message(msg)
+            resp = _handle_jsonrpc_message(msg, transport="stdio")
             if resp is not None:
                 _emit_jsonrpc(resp)
     return 0
