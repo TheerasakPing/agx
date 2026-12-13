@@ -110,6 +110,25 @@ agx account add && agx account list              # Multi-account pool (Plus/Pro/
 agx lang en                                      # Switch UI language (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; also --lang / /lang)
 ```
 
+## Windows: Authenticate through Ego Lite
+
+On Windows/WSL, AGX can use the Gemini session already signed in inside Ego Lite.
+This avoids browser-cookie extraction and does not create a cookie.txt file:
+
+~~~bash
+agx login --browser ego-lite
+agx status --verify
+agx gateway start --host 127.0.0.1 --mode http --daemon
+~~~
+
+The provider keeps session credentials inside the browser and uses the HTTP
+transport. Browser responses are buffered, so live token streaming and the
+Cookie/SAPISID-based WebChannel transport are not available. See
+[docs/EGO-LITE-BROWSER-PROVIDER.md](docs/EGO-LITE-BROWSER-PROVIDER.md).
+
+For the Windows Antigravity MCP registration and the isolated WSL1 launcher,
+see [docs/ANTIGRAVITY-INTEGRATION.md](docs/ANTIGRAVITY-INTEGRATION.md).
+
 | TUI Key / Command | Function |
 |---|---|
 | `Trackpad / ↑↓` / `Option+↑↓` | Smooth history scroll via `DECSET 1007` (keeps left-click drag-to-copy intact) / Cycle input history |

@@ -1775,6 +1775,13 @@ def _write_temp_secret_bytes(dir_path: Path, filename: str, data: bytes) -> Path
     return fpath
 
 
+def is_ego_browser_enabled(state: dict[str, Any] | None = None) -> bool:
+    if os.environ.get("AGX_AUTH_PROVIDER", "").strip().lower() == "ego-browser":
+        return True
+    current = state if isinstance(state, dict) else load_state()
+    return str(current.get("auth_provider") or "").lower() == "ego-browser"
+
+
 def run_curl_request(
     url: str,
     method: str = "GET",
@@ -1791,6 +1798,15 @@ def run_curl_request(
 
     所有敏感头与请求体均经标准输入配置或 0600 临时文件传递，不出现在进程参数表也不受 ARG_MAX 限制。
     """
+    if is_ego_browser_enabled():
+        import ego_browser
+        response = ego_browser.request(url, method=method, headers=headers, body=body, timeout=timeout)
+        response_body = str(response["body"])
+        if include_headers:
+            status_line = f"HTTP/1.1 {response['status']} {response.get('statusText', '')}"
+            header_lines = [f"{key}: {value}" for key, value in (response.get("headers") or {}).items()]
+            response_body = "\r\n".join([status_line, *header_lines, "", response_body])
+        return str(response["status"]), str(response.get("url") or url) if with_meta else "", response_body
     status_marker = "\n__HTTP_STATUS__:"
     url_marker = "\n__EFFECTIVE_URL__:"
     write_out = f"{status_marker}%{{http_code}}{url_marker}%{{url_effective}}" if with_meta else None
@@ -2555,6 +2571,8 @@ def run_curl_with_status(args: list[str], timeout: int = 30) -> tuple[str, str]:
 
 def load_cookie(cookie_file: Path | None = None) -> str:
     """按优先级加载 Cookie：显式文件 > 环境变量 GEMINI_COOKIE > 默认 cookie.txt。"""
+    if cookie_file is None and is_ego_browser_enabled():
+        return ""
     if cookie_file is not None:
         if not cookie_file.exists():
             raise FileNotFoundError(i18n.tr(f"未找到指定的 Cookie 文件: {cookie_file}"))
@@ -2771,7 +2789,8 @@ def save_env_file(state: dict[str, Any]) -> None:
     cookie_path_q = shlex.quote(str(COOKIE_FILE))
     lines = [
         "# 由 agx sync 自动生成；可安全 source",
-        f'if [ -f {cookie_path_q} ]; then export GEMINI_COOKIE="$(cat {cookie_path_q})"; fi',
+        "export AGX_AUTH_PROVIDER=ego-browser" if state.get("auth_provider") == "ego-browser" else "unset AGX_AUTH_PROVIDER",
+        f'if [ -f {cookie_path_q} ]; then export GEMINI_COOKIE="$(cat {cookie_path_q})"; fi' if state.get("auth_provider") != "ego-browser" else "unset GEMINI_COOKIE",
         f"export GEMINI_BL={shlex.quote(str(state.get('bl', DEFAULT_BL)))}",
         f"export GEMINI_FSID={shlex.quote(str(state.get('f_sid', '')))}",
         f"export GEMINI_SNLM0E={shlex.quote(str(state.get('snlm0e', '')))}",
@@ -3261,7 +3280,8 @@ def perform_sync(
     """抓取 /agent 页面、GraphQL XSRF 与可用模型列表，并写入本地配置缓存。"""
     pal = palette or AnsiPalette("auto")
     cookie_str = load_cookie(cookie_file)
-    if not cookie_str and not allow_unauth:
+    ego_mode = is_ego_browser_enabled()
+    if not cookie_str and not allow_unauth and not ego_mode:
         raise RuntimeError(
             i18n.tr(
                 "未检测到 Cookie。请运行 `agx login` 按提示复制浏览器请求，"
@@ -3503,8 +3523,8 @@ def print_sync_report(
     print(f"at (SNlM0e): {mask_secret(state.get('snlm0e', ''), show_secrets)}")
     print(f"X-Server-Token (PI9WOb): {mask_secret(state.get('server_token', ''), show_secrets)}")
 
-    plan_a_ready = bool(state.get("graphql_xsrf")) and bool(health.get("total_keys"))
-    plan_b_ready = bool(health.get("signing_ok")) and bool(state.get("api_key")) and logged_in
+    plan_a_ready = bool(state.get("graphql_xsrf")) and (bool(health.get("total_keys")) or state.get("auth_provider") == "ego-browser")
+    plan_b_ready = bool(health.get("signing_ok")) and bool(state.get("api_key")) and logged_in and state.get("auth_provider") != "ego-browser"
     ctrl_ready = bool(state.get("snlm0e")) and bool(state.get("f_sid"))
     print("")
     print(pal.header("通道就绪状态"))
@@ -5320,6 +5340,13 @@ def _stream_http_subscription(
     live_printer: LiveStreamPrinter,
 ) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
     """流式读取方案 A HTTP 订阅响应（滑动空闲看门狗：只要持续收到思考或正文帧即自动续期，不误杀长程 Deep Think）。"""
+    if is_ego_browser_enabled():
+        status, _, body_text = run_curl_request(url, method="POST", headers=headers, body=body, timeout=timeout, with_meta=True)
+        items = [] if raw_mode else decode_json_stream_items(body_text)
+        if not raw_mode:
+            for item in items:
+                live_printer.on_frame(item)
+        return status, body_text, items, False, "", False
     marker = "\n__HTTP_STATUS__:"
     idle_timeout = max(1, int(timeout or _get_effective_stream_timeout()))
     curl_max_time = max(idle_timeout * 4, MAX_STREAM_WALL_TIME)
@@ -5470,7 +5497,7 @@ def chat_http_mode(
     xsrf = str(state.get("graphql_xsrf") or "")
     live_printer = _new_printer()
     try:
-        if not xsrf and cookie_str and not args.allow_unauth:
+        if not xsrf and (cookie_str or is_ego_browser_enabled(state)) and not args.allow_unauth:
             if interactive:
                 live_printer.on_tick()
             _, fetched_xsrf = fetch_graphql_xsrf(cookie_str=cookie_str, rpc_prefix=rpc_prefix, timeout=20)
@@ -5516,7 +5543,7 @@ def chat_http_mode(
         return _handle_turn_interrupt(live_printer, pal, result_out)
 
     # 对齐 bg3_mountIsland.js Vl()：HTTP 400 XSRF 过期时自动静默刷新一次并重发
-    if _is_xsrf_400_error(http_status, body_text) and cookie_str:
+    if _is_xsrf_400_error(http_status, body_text) and (cookie_str or is_ego_browser_enabled(state)):
         print(pal.warn("[提示] 检测到 XSRF 令牌已过期，正在自动刷新并重试一次..."), flush=True)
         try:
             _, new_xsrf = fetch_graphql_xsrf(cookie_str=cookie_str, rpc_prefix=rpc_prefix, timeout=20)
@@ -6091,6 +6118,16 @@ def _stream_http_raw_callback(
     stall_timeout: float | None = None,
 ) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
     """静默、可取消、滑动空闲看门狗驱动的方案 A HTTP 订阅流（活跃思考或流式输出期间自动续期）。"""
+    if is_ego_browser_enabled():
+        status, _, body_text = run_curl_request(url, method="POST", headers=headers, body=body, timeout=timeout, with_meta=True)
+        items = decode_json_stream_items(body_text)
+        if on_frame is not None:
+            for item in items:
+                if not _is_xsrf_400_frame(item):
+                    on_frame(extract_frame_snapshot(item), item)
+                    if cancel_event is not None and cancel_event.is_set():
+                        return status, body_text, items, False, "", True
+        return status, body_text, items, False, "", False
     marker = "\n__HTTP_STATUS__:"
     idle_timeout = max(1, int(timeout or _get_effective_stream_timeout()))
     eff_idle = min(float(idle_timeout), max(0.2, float(stall_timeout))) if stall_timeout is not None else float(idle_timeout)
@@ -6290,7 +6327,7 @@ def stream_gemini_turn(
         )
 
         xsrf = str(local_state.get("graphql_xsrf") or "")
-        if not xsrf and cookie_str and not allow_unauth:
+        if not xsrf and (cookie_str or is_ego_browser_enabled(local_state)) and not allow_unauth:
             xsrf = _refresh_xsrf_threadsafe(cookie_str, rpc_prefix, "", local_state, timeout=20)
             if xsrf and on_event is not None:
                 on_event("xsrf_refreshed", xsrf)
@@ -6319,7 +6356,7 @@ def stream_gemini_turn(
             stall_timeout=stall_timeout,
         )
 
-        if not cancelled and _is_xsrf_400_error(http_status, body_text) and cookie_str:
+        if not cancelled and _is_xsrf_400_error(http_status, body_text) and (cookie_str or is_ego_browser_enabled(local_state)):
             new_xsrf = _refresh_xsrf_threadsafe(cookie_str, rpc_prefix, xsrf, local_state, timeout=20)
             if new_xsrf:
                 if on_event is not None:
@@ -6376,6 +6413,7 @@ def stream_gemini_turn(
             failed
             and not cancelled
             and not timed_out
+            and not is_ego_browser_enabled(local_state)
             and not _chrome_retried
             and not allow_unauth
             and not (summary.get("text") or "").strip()
@@ -9283,7 +9321,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     pal = get_palette(args)
     cookie_str = load_cookie()
     state = load_state()
-    if (not cookie_str or not state.get("logged_in")) and not args.allow_unauth and sys.stdin.isatty():
+    if (not cookie_str or not state.get("logged_in")) and state.get("auth_provider") != "ego-browser" and not args.allow_unauth and sys.stdin.isatty():
         try:
             import chrome_cookie as _cc
 

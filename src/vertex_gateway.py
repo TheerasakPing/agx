@@ -1524,7 +1524,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 401,
                 "UNAUTHENTICATED",
                 "Request is missing or has an invalid API key. Pass a valid key via "
-                "'x-goog-api-key' header, '?key=' query parameter, or 'Authorization: Bearer <key>'.",
+                "'x-goog-api-key' header or 'Authorization: Bearer <key>'. Query-string keys are disabled by default.",
             )
 
     def _read_json_body(self) -> dict[str, Any]:
@@ -1605,6 +1605,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             self.server.active_requests += 1
 
         try:
+            self._validate_request_security()
             cfg = self.server.runtime_store.get_config()
             if route is None:
                 raise VertexApiError(
@@ -1883,6 +1884,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             or str(cfg.get("transport") or "")
             or None
         )
+        if state.get("auth_provider") == "ego-browser":
+            transport = "http"
         if transport is not None and transport not in ("http", "webchannel"):
             raise VertexApiError(
                 400,
