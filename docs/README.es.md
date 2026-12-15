@@ -83,3 +83,17 @@ agx lang es                                      # Cambiar idioma de interfaz (a
 | **Tokens HMAC con TTL** | Tokens `agt1` autoexpirables con `readonly`/`CIDR` y `revoke <jti>`; clave maestra prohibida en URLs |
 | **Fail2Ban y Origin** | 5 fallos bloquean la IP 15 min; bloqueo `403` de `Origin` cruzado contra CSRF y DNS rebinding |
 | **Sin Shell local y `0600`** | Cero herramientas de shell arbitrario, sin `@file` en MCP, confirmación humana en `154`, apagado tras 60m inactivo y `0600` en `~/.config/agx/` |
+
+**Agradecimientos**
+
+Gracias a [@nguyenzap](https://github.com/nguyenzap) ([#3](https://github.com/xsser/agx/issues/3)), [@anungma](https://github.com/anungma) ([#7](https://github.com/xsser/agx/issues/7)), [@Echiiiro453](https://github.com/Echiiiro453) ([#2](https://github.com/xsser/agx/pull/2)), [@thecoldblooded](https://github.com/thecoldblooded) ([#6](https://github.com/xsser/agx/pull/6)) y [@chbndrhnns](https://github.com/chbndrhnns) ([#1](https://github.com/xsser/agx/issues/1)) por sus diagnósticos y contribuciones.
+
+**Historial de Stars**
+
+<a href="https://star-history.com/#xsser/agx&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=xsser/agx&type=Date" width="100%" />
+  </picture>
+</a>

@@ -123,3 +123,22 @@ agx lang zh-CN                                   # 切换界面语言 (auto|en|z
 | **HMAC 限时/限权令牌** | `agt1` 短期令牌自动过期，支持绑定 `readonly` 或来源 `CIDR` 及 `revoke <jti>` 秒级吊销，严禁永久主密钥上 URL |
 | **Fail2Ban 与 Origin 隔离** | 5 次失败自动封禁 IP 15 分钟；默认 `403` 拦截全部浏览器跨域 `Origin`，阻断 CSRF 与 DNS Rebinding |
 | **零本地 Shell 与 `0600`** | 无任何本机任意 Shell 执行工具、MCP 层不展开 `@file`、`154` 高危卡强制人工确认、60 分钟空闲自动关停、凭证全量 `0600` 存于 `~/.config/agx/` |
+
+**社区致谢**
+
+感谢以下开发者提供的关键问题诊断、功能建议与代码贡献：
+- [@nguyenzap](https://github.com/nguyenzap) — 网关客户端工具路由、`[Tool Result]` 标签对齐与流式沙盒漂移/停滞诊断 ([#3](https://github.com/xsser/agx/issues/3))
+- [@anungma](https://github.com/anungma) — Windows OMP 客户端 `image_url` 多模态网关反馈 ([#7](https://github.com/xsser/agx/issues/7))
+- [@Echiiiro453](https://github.com/Echiiiro453) — Windows 原生运行时兼容与 CDP 会话自动续期 ([#2](https://github.com/xsser/agx/pull/2))
+- [@thecoldblooded](https://github.com/thecoldblooded) — 多模态上传与多账号故障转移探索 ([#6](https://github.com/xsser/agx/pull/6))
+- [@chbndrhnns](https://github.com/chbndrhnns) — 多语言界面本地化建议 ([#1](https://github.com/xsser/agx/issues/1))
+
+**Star 增长趋势**
+
+<a href="https://star-history.com/#xsser/agx&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=xsser/agx&type=Date" width="100%" />
+  </picture>
+</a>

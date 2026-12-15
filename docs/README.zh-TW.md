@@ -83,3 +83,17 @@ agx lang zh-TW                                   # 切換介面語言 (auto|en|z
 | **HMAC 限時/限權權杖** | `agt1` 短期權杖自動過期，支援 `readonly`/`CIDR` 綁定與 `revoke <jti>` 秒級撤銷，嚴禁永久主金鑰上 URL |
 | **Fail2Ban 與 Origin 隔離** | 5 次失敗封鎖 IP 15 分鐘；預設 `403` 攔截全部跨域 `Origin` 防止 CSRF 與 DNS Rebinding |
 | **零本機 Shell 與 `0600`** | 無本機任意 Shell 執行工具、MCP 不展開 `@file`、`154` 強制人工確認、60 分鐘閒置自動關停、憑證 `0600` 存於 `~/.config/agx/` |
+
+**社群致謝**
+
+感謝 [@nguyenzap](https://github.com/nguyenzap) ([#3](https://github.com/xsser/agx/issues/3))、[@anungma](https://github.com/anungma) ([#7](https://github.com/xsser/agx/issues/7))、[@Echiiiro453](https://github.com/Echiiiro453) ([#2](https://github.com/xsser/agx/pull/2))、[@thecoldblooded](https://github.com/thecoldblooded) ([#6](https://github.com/xsser/agx/pull/6)) 與 [@chbndrhnns](https://github.com/chbndrhnns) ([#1](https://github.com/xsser/agx/issues/1)) 的問題診斷與貢獻。
+
+**Star 成長趨勢**
+
+<a href="https://star-history.com/#xsser/agx&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=xsser/agx&type=Date" width="100%" />
+  </picture>
+</a>

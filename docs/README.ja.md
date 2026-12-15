@@ -86,3 +86,17 @@ agx lang ja                                      # UI言語切替 (auto|en|zh-CN
 | **HMAC 期限付きトークン** | `agt1` トークンは自動失効・`readonly`/`CIDR` 制限・`revoke <jti>` 対応、マスターキーの URL 記載を禁止 |
 | **Fail2Ban と Origin 遮断** | 5 回失敗で IP を 15 分遮断；ブラウザ `Origin` を `403` 拒否し CSRF / DNS リバインディングを防止 |
 | **任意シェル非搭載・`0600`** | ローカルシェル実行ツール無し、MCP 内 `@file` 無効、`154` 承認必須、60 分無通信停止、`~/.config/agx/` は `0600` |
+
+**謝辞 (Acknowledgments)**
+
+フィードバックと改善に貢献いただいた [@nguyenzap](https://github.com/nguyenzap) ([#3](https://github.com/xsser/agx/issues/3))、[@anungma](https://github.com/anungma) ([#7](https://github.com/xsser/agx/issues/7))、[@Echiiiro453](https://github.com/Echiiiro453) ([#2](https://github.com/xsser/agx/pull/2))、[@thecoldblooded](https://github.com/thecoldblooded) ([#6](https://github.com/xsser/agx/pull/6))、[@chbndrhnns](https://github.com/chbndrhnns) ([#1](https://github.com/xsser/agx/issues/1)) に感謝いたします。
+
+**Star 推移**
+
+<a href="https://star-history.com/#xsser/agx&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=xsser/agx&type=Date" width="100%" />
+  </picture>
+</a>

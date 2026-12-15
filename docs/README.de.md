@@ -83,3 +83,17 @@ agx lang de                                      # UI-Sprache wechseln (auto|en|
 | **HMAC-TTL-Tokens** | `agt1`-Tokens laufen automatisch ab (`readonly`/`CIDR`, `revoke <jti>`); Master-Keys in URLs verboten |
 | **Fail2Ban & Origin-Schutz** | 5 Fehlversuche sperren IP für 15 Min.; Browser-`Origin` wird mit `403` gegen CSRF/DNS-Rebinding blockiert |
 | **Keine lokale Shell & `0600`** | Kein beliebiger Shell-Kanal, kein `@file` im MCP, Bestätigungspflicht bei `154`, Auto-Stop nach 60m Leerlauf und `0600` in `~/.config/agx/` |
+
+**Danksagung**
+
+Vielen Dank an [@nguyenzap](https://github.com/nguyenzap) ([#3](https://github.com/xsser/agx/issues/3)), [@anungma](https://github.com/anungma) ([#7](https://github.com/xsser/agx/issues/7)), [@Echiiiro453](https://github.com/Echiiiro453) ([#2](https://github.com/xsser/agx/pull/2)), [@thecoldblooded](https://github.com/thecoldblooded) ([#6](https://github.com/xsser/agx/pull/6)) und [@chbndrhnns](https://github.com/chbndrhnns) ([#1](https://github.com/xsser/agx/issues/1)) für Feedback, Diagnosen und Beiträge.
+
+**Star-Verlauf**
+
+<a href="https://star-history.com/#xsser/agx&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=xsser/agx&type=Date" width="100%" />
+  </picture>
+</a>

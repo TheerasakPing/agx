@@ -123,3 +123,22 @@ agx lang en                                      # Switch UI language (auto|en|z
 | **HMAC Scoped TTL Tokens** | `agt1` tokens auto-expire, bind to `readonly` or client `CIDR`, support `revoke <jti>`, and ban master keys in URLs |
 | **Fail2Ban & Origin Guard** | 5 failures ban IP for 15m; cross-origin browser `Origin` headers blocked (`403`) against CSRF / DNS rebinding |
 | **No Arbitrary Shell & `0600`** | Zero local shell execution tools, no `@file` expansion in MCP, human `user_confirmed: true` gate on `154` cards, 60m idle auto-stop, and `0600` storage in `~/.config/agx/` |
+
+**Acknowledgments**
+
+Special thanks to everyone who reported edge cases, shared diagnostics, and contributed improvements:
+- [@nguyenzap](https://github.com/nguyenzap) — Gateway client tool-call routing, `[Tool Result]` labeling & stream drift/stall diagnostics ([#3](https://github.com/xsser/agx/issues/3))
+- [@anungma](https://github.com/anungma) — Windows OMP multimodal `image_url` gateway feedback ([#7](https://github.com/xsser/agx/issues/7))
+- [@Echiiiro453](https://github.com/Echiiiro453) — Native Windows runtime compatibility & CDP session renewal ([#2](https://github.com/xsser/agx/pull/2))
+- [@thecoldblooded](https://github.com/thecoldblooded) — Multimodal upload & multi-account failover exploration ([#6](https://github.com/xsser/agx/pull/6))
+- [@chbndrhnns](https://github.com/chbndrhnns) — Multi-language UI localization proposal ([#1](https://github.com/xsser/agx/issues/1))
+
+**Star History**
+
+<a href="https://star-history.com/#xsser/agx&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=xsser/agx&type=Date" width="100%" />
+  </picture>
+</a>

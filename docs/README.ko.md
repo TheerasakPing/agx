@@ -86,3 +86,17 @@ agx lang ko                                      # UI 언어 전환 (auto|en|zh-
 | **HMAC 단기 제한 토큰** | `agt1` 토큰 자동 만료, `readonly`/`CIDR` 바인딩, `revoke <jti>` 즉시 폐기, 마스터 키 URL 노출 금지 |
 | **Fail2Ban 및 Origin 차단** | 5회 실패 시 15분 IP 차단; 브라우저 교차 `Origin` `403` 차단으로 CSRF 및 DNS 리바인딩 방어 |
 | **로컬 셸 미포함 및 `0600`** | 임의 셸 실행 도구 없음, MCP `@file` 비활성화, `154` 카드 사용자 승인 강제, 60분 유휴 자동 종료, `~/.config/agx/` `0600` 보호 |
+
+**감사의 말 (Acknowledgments)**
+
+피드백과 개선에 기여해 주신 [@nguyenzap](https://github.com/nguyenzap) ([#3](https://github.com/xsser/agx/issues/3)), [@anungma](https://github.com/anungma) ([#7](https://github.com/xsser/agx/issues/7)), [@Echiiiro453](https://github.com/Echiiiro453) ([#2](https://github.com/xsser/agx/pull/2)), [@thecoldblooded](https://github.com/thecoldblooded) ([#6](https://github.com/xsser/agx/pull/6)), [@chbndrhnns](https://github.com/chbndrhnns) ([#1](https://github.com/xsser/agx/issues/1)) 님께 감사드립니다.
+
+**Star 성장 추이**
+
+<a href="https://star-history.com/#xsser/agx&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=xsser/agx&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=xsser/agx&type=Date" width="100%" />
+  </picture>
+</a>
