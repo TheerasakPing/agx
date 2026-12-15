@@ -871,6 +871,95 @@ class BrowserOsAndUserConfigTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     uc.set_config_value("auth.browser", "firefox")
 
+    def test_linux_sandbox_crash_auto_retries_with_no_sandbox_and_killpg_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prof_dir = Path(td) / "linux_cdp_prof"
+            prof_dir.mkdir(parents=True)
+            fake_bin = Path(td) / "chromium"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            launched_cmds: list[list[str]] = []
+
+            def fake_popen(cmd: list[str], **kwargs: Any) -> Any:
+                launched_cmds.append(list(cmd))
+                p = mock.MagicMock()
+                p.pid = 77700 + len(launched_cmds)
+                p.wait.return_value = 0
+                if len(launched_cmds) == 1:
+                    # First attempt (without --no-sandbox) fails immediately with Debian/Ubuntu AppArmor error
+                    err_fd = kwargs.get("stderr")
+                    if isinstance(err_fd, int):
+                        os.write(
+                            err_fd,
+                            b"[1:1:ERROR:zygote_host_impl_linux.cc(130)] No usable sandbox! Try using --no-sandbox.\n",
+                        )
+                    p.returncode = 1
+                    p.poll.return_value = 1
+                else:
+                    p.returncode = None
+                    p.poll.return_value = None
+                    (prof_dir / "DevToolsActivePort").write_text("45678\n/devtools/browser/retry-ok\n", encoding="utf-8")
+                return p
+
+            fake_ws = mock.MagicMock()
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(cdp, "_linux_needs_no_sandbox_upfront", return_value=False),
+                mock.patch.object(subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(cdp, "_discover_page_ws_url", return_value="ws://127.0.0.1:45678/devtools/page/1"),
+                mock.patch.object(cdp, "_CdpWebSocket", return_value=fake_ws),
+                mock.patch.object(
+                    cdp,
+                    "_poll_cookies_until_ready",
+                    return_value=({"__Secure-1PSID": "lin_ck", "SAPISID": "lin_sap"}, fake_ws),
+                ),
+            ):
+                ck_str, det, _ = cdp._harvest_cdp_session(
+                    browser_hint=str(fake_bin),
+                    profile_dir=prof_dir,
+                    headless=True,
+                    timeout=10,
+                )
+
+            self.assertEqual(det, "chromium")
+            self.assertIn("__Secure-1PSID=lin_ck", ck_str)
+            self.assertEqual(len(launched_cmds), 2)
+            self.assertNotIn("--no-sandbox", launched_cmds[0])
+            self.assertIn("--disable-dev-shm-usage", launched_cmds[0])
+            self.assertIn("--no-sandbox", launched_cmds[1])
+
+            # Verify POSIX process-group SIGKILL fallback & stderr temp-file cleanup when wait() times out
+            err_log = prof_dir / ".cdp_stderr.log"
+            err_log.write_text("temp stderr\n", encoding="utf-8")
+            stuck_proc = mock.MagicMock()
+            stuck_proc.pid = 88899
+            stuck_proc._agx_own_pgrp = True
+            stuck_proc._agx_stderr_file = err_log
+            stuck_proc.poll.return_value = None
+            stuck_proc.wait.side_effect = [subprocess.TimeoutExpired(cmd="chromium", timeout=3), 0]
+
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch("os.killpg") as m_killpg,
+            ):
+                cdp._terminate_browser_process(stuck_proc, ws=None)
+
+            m_killpg.assert_called_once()
+            self.assertEqual(m_killpg.call_args.args[0], 88899)
+            self.assertFalse(err_log.exists())
+
+            # Verify real subprocess.Popen waits briefly after Browser.close so SQLite CookieStore flushes cleanly
+            real_subproc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(0.08)"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            ws_closing = mock.MagicMock()
+            with mock.patch.object(real_subproc, "terminate", wraps=real_subproc.terminate) as spy_term:
+                cdp._terminate_browser_process(real_subproc, ws=ws_closing)
+            self.assertEqual(real_subproc.returncode, 0)
+            spy_term.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

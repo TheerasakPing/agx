@@ -4188,11 +4188,8 @@ def _is_pid_alive(pid: int) -> bool:
                 close_h(handle)
         except Exception:  # noqa: BLE001
             return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+    alive, _ = ga.inspect_posix_pid(pid)
+    return alive
 
 
 def _is_gateway_pid(pid: int) -> bool:
@@ -4228,20 +4225,12 @@ def _is_gateway_pid(pid: int) -> bool:
                 close_h(handle)
         except Exception:  # noqa: BLE001
             return False
-    try:
-        proc = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return False
-        cmd_line = proc.stdout.strip()
-        return "agx" in cmd_line and ("gateway" in cmd_line or "gw" in cmd_line or "serve" in cmd_line)
-    except Exception:  # noqa: BLE001
+    alive, cmd_line = ga.inspect_posix_pid(pid)
+    if not alive:
+        return False
+    if cmd_line is None:
         return True
+    return "agx" in cmd_line and ("gateway" in cmd_line or "gw" in cmd_line or "serve" in cmd_line)
 
 
 def _cmd_gw_init(args: argparse.Namespace) -> int:

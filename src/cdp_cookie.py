@@ -29,6 +29,7 @@ import ntpath
 import os
 import posixpath
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -274,6 +275,53 @@ def _parse_devtools_active_port(raw_text: str) -> tuple[int, str]:
     return port, ws_path
 
 
+def _read_cdp_stderr_tail(profile_dir: Path, max_chars: int = 320) -> str:
+    err_file = profile_dir / ".cdp_stderr.log"
+    if not err_file.is_file():
+        return ""
+    try:
+        with err_file.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 4096), os.SEEK_SET)
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    prioritized = [ln for ln in lines if any(k in ln.lower() for k in ("error:", "fatal:", "sandbox", "singleton"))]
+    chosen = " | ".join((prioritized or lines)[-2:])
+    return chosen[:max_chars]
+
+
+def _linux_needs_no_sandbox_upfront() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    get_euid = getattr(os, "geteuid", None)
+    if callable(get_euid):
+        try:
+            if get_euid() == 0:
+                return True
+        except OSError:
+            pass
+    return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+
+
+def _is_linux_sandbox_crash(stderr_text: str) -> bool:
+    low = (stderr_text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "no usable sandbox",
+            "running as root without --no-sandbox",
+            "zygote_host_impl_linux",
+            "setuid_sandbox_host",
+            "namespace_sandbox",
+        )
+    )
+
+
 def _wait_for_devtools_active_port(
     proc: subprocess.Popen[Any],
     profile_dir: Path,
@@ -292,9 +340,11 @@ def _wait_for_devtools_active_port(
             except (OSError, ValueError) as exc:
                 last_err = exc
         if proc.poll() is not None:
+            err_tail = _read_cdp_stderr_tail(profile_dir)
+            reason_suffix = f" [stderr: {err_tail}]" if err_tail else "（可能同一 Profile 已被其他浏览器占用）"
             raise RuntimeError(
                 i18n.tr(
-                    f"CDP 浏览器进程提前退出 (exit={proc.returncode})，未能生成有效的 DevToolsActivePort（可能同一 Profile 已被其他浏览器占用）。"
+                    f"CDP 浏览器进程提前退出 (exit={proc.returncode})，未能生成有效的 DevToolsActivePort{reason_suffix}。"
                 )
             )
         time.sleep(0.05)
@@ -722,14 +772,17 @@ def _launch_cdp_browser(
     profile_dir: Path,
     headless: bool,
     target_url: str = GEMINI_APP_URL,
+    no_sandbox: bool = False,
 ) -> subprocess.Popen[Any]:
     port_file = profile_dir / "DevToolsActivePort"
-    try:
-        port_file.unlink()
-    except FileNotFoundError:
-        pass
-    except OSError:
-        pass
+    err_file = profile_dir / ".cdp_stderr.log"
+    for stale_f in (port_file, err_file):
+        try:
+            stale_f.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
 
     cmd = [
         binary_path,
@@ -739,26 +792,68 @@ def _launch_cdp_browser(
         "--no-first-run",
         "--no-default-browser-check",
     ]
+    if headless:
+        cmd.append("--headless=new")
+        cmd.append("--disable-gpu")
+        if sys.platform.startswith("linux"):
+            cmd.append("--disable-dev-shm-usage")
+    if no_sandbox or _linux_needs_no_sandbox_upfront():
+        cmd.append("--no-sandbox")
+
     popen_kwargs: dict[str, Any] = {
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
     }
-    if headless:
-        cmd.append("--headless=new")
-        if sys.platform == "win32":
+    if sys.platform == "win32":
+        if headless:
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    else:
+        popen_kwargs["start_new_session"] = True
+
     cmd.append(target_url)
-    return subprocess.Popen(cmd, **popen_kwargs)
+
+    err_fd: int | None = None
+    try:
+        err_fd = os.open(str(err_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        popen_kwargs["stderr"] = err_fd
+    except OSError:
+        err_fd = None
+
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+    finally:
+        if err_fd is not None:
+            try:
+                os.close(err_fd)
+            except OSError:
+                pass
+
+    if type(proc) is subprocess.Popen:
+        if sys.platform != "win32":
+            setattr(proc, "_agx_own_pgrp", True)
+        setattr(proc, "_agx_stderr_file", err_file)
+    return proc
+
+
+def _cleanup_proc_stderr_file(proc: subprocess.Popen[Any] | None) -> None:
+    err_f = getattr(proc, "_agx_stderr_file", None)
+    if isinstance(err_f, Path):
+        try:
+            err_f.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _terminate_browser_process(
     proc: subprocess.Popen[Any] | None,
     ws: _CdpWebSocket | None = None,
 ) -> None:
-    """可靠关闭 CDP 连接并回收整个浏览器进程树（在 finally 中百分百执行）。"""
+    """可靠关闭 CDP 连接并回收整个浏览器进程树（优先等待 Browser.close 刷盘 Cookie，超时再强杀）。"""
+    browser_close_sent = False
     if ws is not None:
         try:
             ws.call("Browser.close", {}, timeout=1.5)
+            browser_close_sent = True
         except Exception:  # noqa: BLE001
             pass
         finally:
@@ -770,6 +865,15 @@ def _terminate_browser_process(
     if proc is None:
         return
 
+    # 真实浏览器收到 Browser.close 后需约 30~300ms 将 Network Service 内存 Cookie 刷入 SQLite；
+    # 若立即发送 SIGTERM 会腰斩 Linux Chromium 的异步 FlushStore 导致新登录/轮换 Cookie 丢失。
+    if browser_close_sent and type(proc) is subprocess.Popen:
+        grace_deadline = time.monotonic() + 1.5
+        while time.monotonic() < grace_deadline:
+            if proc.poll() is not None:
+                break
+            time.sleep(0.02)
+
     try:
         if proc.poll() is None:
             proc.terminate()
@@ -778,11 +882,13 @@ def _terminate_browser_process(
 
     try:
         proc.wait(timeout=3)
+        _cleanup_proc_stderr_file(proc)
         return
     except subprocess.TimeoutExpired:
         pass
     except Exception:  # noqa: BLE001
         if proc.poll() is not None:
+            _cleanup_proc_stderr_file(proc)
             return
 
     if sys.platform == "win32":
@@ -800,6 +906,13 @@ def _terminate_browser_process(
         except Exception:  # noqa: BLE001
             pass
     else:
+        if getattr(proc, "_agx_own_pgrp", None) is True and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:
+            killpg_fn = getattr(os, "killpg", None)
+            if callable(killpg_fn):
+                try:
+                    killpg_fn(proc.pid, getattr(signal, "SIGKILL", 9))
+                except Exception:  # noqa: BLE001
+                    pass
         try:
             proc.kill()
         except Exception:  # noqa: BLE001
@@ -808,6 +921,7 @@ def _terminate_browser_process(
             proc.wait(timeout=2)
         except Exception:  # noqa: BLE001
             pass
+    _cleanup_proc_stderr_file(proc)
 
 
 def _poll_cookies_until_ready(
@@ -926,17 +1040,43 @@ def _harvest_cdp_session(
     proc: subprocess.Popen[Any] | None = None
     ws: _CdpWebSocket | None = None
     try:
+        used_no_sandbox = _linux_needs_no_sandbox_upfront()
         proc = _launch_cdp_browser(
             binary_path=binary_path,
             profile_dir=eff_prof,
             headless=headless,
             target_url=GEMINI_APP_URL,
+            no_sandbox=used_no_sandbox,
         )
-        port, _ws_browser_path = _wait_for_devtools_active_port(
-            proc,
-            eff_prof,
-            timeout=startup_budget,
-        )
+        try:
+            port, _ws_browser_path = _wait_for_devtools_active_port(
+                proc,
+                eff_prof,
+                timeout=startup_budget,
+            )
+        except RuntimeError as launch_exc:
+            # Ubuntu 23.10+/Debian AppArmor 禁用非特权 userns 时，按需降级重试一次 --no-sandbox
+            if (
+                sys.platform.startswith("linux")
+                and not used_no_sandbox
+                and (_is_linux_sandbox_crash(str(launch_exc)) or _is_linux_sandbox_crash(_read_cdp_stderr_tail(eff_prof)))
+            ):
+                _terminate_browser_process(proc)
+                proc = _launch_cdp_browser(
+                    binary_path=binary_path,
+                    profile_dir=eff_prof,
+                    headless=headless,
+                    target_url=GEMINI_APP_URL,
+                    no_sandbox=True,
+                )
+                retry_budget = max(1.0, min(startup_budget, overall_deadline - time.monotonic()))
+                port, _ws_browser_path = _wait_for_devtools_active_port(
+                    proc,
+                    eff_prof,
+                    timeout=retry_budget,
+                )
+            else:
+                raise
         rem_for_target = max(1.0, min(15.0, overall_deadline - time.monotonic()))
         page_ws_url = _discover_page_ws_url(
             port,

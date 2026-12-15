@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -752,6 +753,67 @@ class CliCdpTuiMcpIntegrationTests(_IsolatedAgxHomeTestCase):
             self.assertEqual(app.bound_account, "ultra-backup")
             self.assertTrue(app.handle_slash_command("/account auto"))
             self.assertEqual(app.bound_account, "")
+
+    def test_cli_version_flag_and_posix_zombie_pid_detection(self) -> None:
+        # 1) `agx --version` and `agx -V` route through `ga.main(...)` cleanly and exit 0
+        for flag in ("--version", "-V"):
+            ver_buf = io.StringIO()
+            with contextlib.redirect_stdout(ver_buf):
+                with self.assertRaises(SystemExit) as ver_exit:
+                    ga.main([flag])
+            self.assertEqual(ver_exit.exception.code, 0)
+            self.assertIn(ga.AGX_VERSION, ver_buf.getvalue())
+
+        # 2) Linux `/proc/<pid>/status` zombie State: Z must return False (not alive), while State: S reads cmdline without `ps`
+        orig_read_text = Path.read_text
+        orig_read_bytes = Path.read_bytes
+        orig_is_dir = Path.is_dir
+
+        fake_proc_state = {"status": "Name:\tpython3\nState:\tZ (zombie)\nPid:\t4242\n", "cmdline": b""}
+
+        def _patched_is_dir(p: Path) -> bool:
+            if str(p) == "/proc":
+                return True
+            return orig_is_dir(p)
+
+        def _patched_read_text(p: Path, *a: Any, **kw: Any) -> str:
+            if str(p) == "/proc/4242/status":
+                return fake_proc_state["status"]
+            return orig_read_text(p, *a, **kw)
+
+        def _patched_read_bytes(p: Path) -> bytes:
+            if str(p) == "/proc/4242/cmdline":
+                return fake_proc_state["cmdline"]
+            return orig_read_bytes(p)
+
+        with (
+            mock.patch.object(sys, "platform", "linux"),
+            mock.patch("os.waitpid", side_effect=ChildProcessError),
+            mock.patch("os.kill", return_value=None),
+            mock.patch.object(Path, "is_dir", _patched_is_dir),
+            mock.patch.object(Path, "read_text", _patched_read_text),
+            mock.patch.object(Path, "read_bytes", _patched_read_bytes),
+            mock.patch.object(subprocess, "run", side_effect=AssertionError("Should not invoke ps on Linux /proc")),
+        ):
+            self.assertEqual(ga.inspect_posix_pid(4242), (False, None))
+            self.assertFalse(vg._is_pid_alive(4242))
+
+            fake_proc_state["status"] = "Name:\tpython3\nState:\tS (sleeping)\nPid:\t4242\n"
+            fake_proc_state["cmdline"] = b"python3\x00/repo/bin/agx\x00gateway\x00start\x00--port\x0018080\x00"
+            alive, cmd = ga.inspect_posix_pid(4242)
+            self.assertTrue(alive)
+            self.assertIn("gateway start", cmd or "")
+            self.assertTrue(vg._is_gateway_pid(4242))
+
+        # 3) macOS / BSD fallback filters `Z+` zombie state via `ps -o state=,command=`
+        fake_ps_res = subprocess.CompletedProcess(args=["ps"], returncode=0, stdout="Z+   (python3)\n", stderr="")
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch("os.waitpid", side_effect=ChildProcessError),
+            mock.patch("os.kill", return_value=None),
+            mock.patch.object(subprocess, "run", return_value=fake_ps_res),
+        ):
+            self.assertEqual(ga.inspect_posix_pid(5353), (False, None))
 
 
 if __name__ == "__main__":

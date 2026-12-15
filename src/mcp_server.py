@@ -369,26 +369,10 @@ def _is_expected_worker_alive(pid: int, task_id: str, expected_create_time: int 
             return actual_ct > 0 and actual_ct == int(expected_create_time)
         except Exception:  # noqa: BLE001
             return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+    alive, cmd = ga.inspect_posix_pid(pid)
+    if not alive or not cmd:
         return False
-    except PermissionError:
-        return False
-    except OSError:
-        return False
-    try:
-        proc = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-        cmd = (proc.stdout or "").strip()
-        return ("_mcp-worker" in cmd) and (task_id in cmd)
-    except Exception:  # noqa: BLE001
-        return False
+    return ("_mcp-worker" in cmd) and (task_id in cmd)
 
 
 def _reconcile_task_unlocked(task_id: str, task: dict[str, Any]) -> dict[str, Any]:

@@ -1150,22 +1150,10 @@ def _is_mcp_http_pid_alive(pid: int) -> bool:
                 close_h(handle)
         except Exception:  # noqa: BLE001
             return False
-    try:
-        os.kill(pid, 0)
-    except OSError:
+    alive, cmd = ga.inspect_posix_pid(pid)
+    if not alive or not cmd:
         return False
-    try:
-        proc = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-        cmd = (proc.stdout or "").strip()
-        return ("mcp-http" in cmd) or ("mcp-serve" in cmd)
-    except Exception:  # noqa: BLE001
-        return False
+    return ("mcp-http" in cmd) or ("mcp-serve" in cmd)
 
 
 def probe_mcp_http_health(cfg: dict[str, Any], *, port_override: int | None = None, timeout: float = 0.6) -> dict[str, Any] | None:

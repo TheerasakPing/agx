@@ -207,10 +207,95 @@ def _state_flock() -> Iterator[None]:
                 finally:
                     os.close(fd)
 
+AGX_VERSION = "1.2.0"
+
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
+
+
+def inspect_posix_pid(pid: int) -> tuple[bool, str | None]:
+    """检测 POSIX 进程是否真正存活（剔除 `Z` 僵尸与 `X` 死亡态）并返回其命令行。
+
+    Linux 优先零子进程读取 `/proc/<pid>/status` 与 `/proc/<pid>/cmdline`（兼容无 `ps` 的精简容器并避免
+    容器内无 `--init` 时将已终止的 `Z (zombie)` 守护进程误判为存活）；macOS/BSD 回退 `ps -o state=,command=`。
+    返回 `(alive, cmdline)`；若进程存活但当前环境/权限无法读取命令行，`cmdline` 为 `None`。
+    """
+    if not isinstance(pid, int) or pid <= 0:
+        return False, None
+
+    waitpid_fn = getattr(os, "waitpid", None)
+    wnohang = getattr(os, "WNOHANG", 1)
+    if callable(waitpid_fn):
+        try:
+            wpid, _ = waitpid_fn(pid, wnohang)
+            if wpid == pid:
+                return False, None
+        except OSError:
+            pass
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False, None
+    except PermissionError:
+        pass
+    except OSError:
+        return False, None
+
+    proc_dir = Path("/proc") / str(pid)
+    status_file = proc_dir / "status"
+    if sys.platform.startswith("linux") and Path("/proc").is_dir():
+        try:
+            status_txt = status_file.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return False, None
+        except PermissionError:
+            return True, None
+        except OSError:
+            return False, None
+
+        for line in status_txt.splitlines():
+            if line.startswith("State:"):
+                state_code = line.split(":", 1)[1].strip()[:1].upper()
+                if state_code in ("Z", "X"):
+                    return False, None
+                break
+
+        try:
+            raw_cmd = (proc_dir / "cmdline").read_bytes()
+            cmd_txt = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+            return True, cmd_txt
+        except FileNotFoundError:
+            return False, None
+        except OSError:
+            return True, None
+
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "state=,command="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False, None
+        out = (proc.stdout or "").strip()
+        if not out:
+            return False, None
+        first_line = out.splitlines()[0].strip()
+        parts = first_line.split(None, 1)
+        state_tok = parts[0].upper() if parts else ""
+        if state_tok.startswith(("Z", "X")):
+            return False, None
+        cmd_str = parts[1].strip() if len(parts) > 1 else ""
+        return True, cmd_str
+    except FileNotFoundError:
+        return True, None
+    except Exception:  # noqa: BLE001
+        return True, None
 ORIGIN = "https://gemini.google.com"
 DEFAULT_RPC_PREFIX = "/_/BardChatUi"
 
@@ -9787,6 +9872,12 @@ def build_parser() -> argparse.ArgumentParser:
         description="agx 终端客户端（支持 Claude Code 风格连续交互、Thinking 流式、彩色排版与模型切换）",
     )
     parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {AGX_VERSION}",
+    )
+    parser.add_argument(
         "--color",
         choices=("auto", "always", "never"),
         default="auto",
@@ -10090,6 +10181,8 @@ def _route_cli_argv(argv: list[str]) -> list[str] | None:
         if sys.stdin.isatty():
             return ["repl", *argv]
         return None
+    if argv[idx] in ("-V", "--version"):
+        return argv
     if argv[idx] not in KNOWN_SUBCOMMANDS and argv[idx].startswith("-"):
         return ["repl", *argv]
     return argv
