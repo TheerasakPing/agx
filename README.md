@@ -94,9 +94,9 @@ agx launch agy                                   # Isolated Antigravity CLI sess
 
 | Protocol Surface | Base URL | Supported Endpoints &amp; Agent Capabilities |
 |---|---|---|
-| **OpenAI Compatible** | `http://127.0.0.1:18080/v1` | `GET /v1/models`, `POST /v1/chat/completions` (`reasoning_content` + `tool_calls`), `POST /v1/responses` (Codex) |
-| **Anthropic Compatible** | `http://127.0.0.1:18080` | `POST /v1/messages` (`thinking` + `signature_delta` + `tool_use` / `tool_result`), `POST /v1/messages/count_tokens` |
-| **Gemini / Vertex AI** | `http://127.0.0.1:18080` | `:generateContent`, `:streamGenerateContent?alt=sse` (`thought` + `functionCall`), `google-genai` SDK |
+| **OpenAI Compatible** | `http://127.0.0.1:18080/v1` | `GET /v1/models`, `POST /v1/chat/completions` (`reasoning_content` + `tool_calls` + `image_url`/`file`), `POST /v1/responses` (`input_image`/`input_file`) |
+| **Anthropic Compatible** | `http://127.0.0.1:18080` | `POST /v1/messages` (`thinking` + `signature_delta` + `tool_use`/`tool_result` + `image`/`document`), `POST /v1/messages/count_tokens` |
+| **Gemini / Vertex AI** | `http://127.0.0.1:18080` | `:generateContent`, `:streamGenerateContent?alt=sse` (`thought` + `functionCall` + `inlineData`/`fileData`), `google-genai` SDK |
 
 <img src="assets/gemini.svg" width="16" height="16" align="absmiddle" /> **Terminal TUI &amp; One-Shot CLI**
 
@@ -104,7 +104,7 @@ agx launch agy                                   # Isolated Antigravity CLI sess
 agx                                              # Full-screen TUI (trackpad history scroll + direct mouse drag-to-copy + live tok/s)
 agx resume [keyword]                             # Search & resume 40-200 turns of web history (auto-heals expired Chrome session)
 agx -r https://share.gemini.google/ExAmPlEShArE  # Continue from share short link / URL / c_xxx (add --classic for native scrollback)
-agx chat "Audit @src/mcp_http.py"                # One-shot CLI (@file inlines local text; --output-format json)
+agx chat "Audit @src/mcp_http.py @ui.png"        # One-shot CLI (@file inlines text & uploads images/PDFs; --output-format json)
 agx lang en                                      # Switch UI language (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; also --lang / /lang)
 ```
 

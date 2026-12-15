@@ -68,12 +68,12 @@ agx mcp-http token --ttl 30m                    # Jeton auto-expirable 30m (coup
 
 ```bash
 agx mcp-agent install                            # Installe le menu déroulant `/gemini-web*` avec relais Subagent léger `flash_lite` (`agx config` personnalisable)
-agx gateway start --daemon                       # Passerelle locale 127.0.0.1:18080 (OpenAI /v1 + Anthropic /v1/messages + Vertex + Tool Calling)
+agx gateway start --daemon                       # Passerelle locale 127.0.0.1:18080 (OpenAI /v1 + Anthropic /v1/messages + Vertex + Tool Calling + images/PDF multimodal)
 agx connect --show-secrets                       # Configurer le sélecteur de modèles dans Cursor / Cherry Studio / OpenCode / Codex
 agx launch claude                                # Session isolée Claude Code / `agx launch agy` avec `/model` routé vers agx
 agx                                              # TUI plein écran (défilement pavé tactile DECSET 1007 + copie souris + tok/s en direct)
 agx resume [mot-clé]                             # Reprendre 40 à 200 tours d'historique web (/more + renouvellement auto Chrome)
-agx chat "Audite @src/mcp_http.py"               # CLI direct (@file joint un texte; --output-format json)
+agx chat "Audite @src/mcp_http.py @ui.png"       # CLI direct (@file joint texte et images/PDF; --output-format json)
 agx lang fr                                      # Changer la langue de l'interface (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang)
 ```
 

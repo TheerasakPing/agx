@@ -68,13 +68,13 @@ agx mcp-http token --ttl 30m                    # 30 分自動失効トークン
 
 ```bash
 agx mcp-agent install                            # `/gemini-web*` ドロップダウン直選＆軽量 `flash_lite` Subagent 省枠転送プラグイン導入 (`agx config` で設定可)
-agx gateway start --daemon                       # 127.0.0.1:18080 3プロトコル互換ゲートウェイ (OpenAI /v1・Anthropic /v1/messages・Vertex + ツール呼出合成)
+agx gateway start --daemon                       # 127.0.0.1:18080 3プロトコル互換ゲートウェイ (OpenAI /v1・Anthropic /v1/messages・Vertex + ツール呼出合成 + 画像/PDF マルチモーダル)
 agx connect --show-secrets                       # Cursor / Cherry Studio / Cline 用モデルピッカー設定 (opencode/codex --write 対応)
 agx launch claude                                # 既存設定を汚さず Claude Code / `agx launch agy` の `/model` を agx 経由で起動
 agx                                              # フルスクリーン TUI (トラックパッド履歴スクロール + マウス選択コピー + リアルタイム tok/s)
 agx resume [キーワード]                           # ID 不要で 40〜200 ターンの Web 履歴を検索・再開 (/more 対応・Chrome 自動セッション更新)
 agx -r https://share.gemini.google/ExAmPlEShArE  # 共有リンク / URL / c_xxx から再開 (--classic でネイティブスクロール)
-agx chat "@src/mcp_http.py を監査"                # 単発 CLI (@file 添付; --output-format json 対応)
+agx chat "@src/mcp_http.py @ui.png を監査"        # 単発 CLI (@file テキスト添付・画像/PDF アップロード; --output-format json 対応)
 agx lang ja                                      # UI言語切替 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang 対応)
 ```
 

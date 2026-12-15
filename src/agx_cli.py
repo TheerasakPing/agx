@@ -9,11 +9,13 @@ from __future__ import annotations
 import argparse
 import base64
 import codecs
+import concurrent.futures
 try:
     import fcntl
 except ImportError:  # Windows: POSIX-only module
     import agx_fcntl_win as fcntl  # type: ignore[no-redef]
 import hashlib
+import ipaddress
 import json
 import os
 import random
@@ -21,6 +23,7 @@ import re
 import selectors
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -214,6 +217,37 @@ DEFAULT_RPC_PREFIX = "/_/BardChatUi"
 DEFAULT_BL = "boq_gemini-web-uiserver_20261120.16_p0"
 DEFAULT_API_KEY = ""
 DEFAULT_PA_HOST = "https://geminiweb-pa.clients6.google.com"
+DEFAULT_UPLOAD_URL = "https://push.clients6.google.com/upload/"
+DEFAULT_UPLOAD_FEED = "feeds/mcudyrk2a4khkz"
+DEFAULT_UPLOAD_PCTX = "CgcSBWjK7pYx"
+DEFAULT_UPLOAD_TENANT = "bard-storage"
+_ALLOWED_UPLOAD_HOSTS = frozenset({
+    "push.clients6.google.com",
+    "contribution-qw.usercontent.google.com",
+    "contribution-rt.usercontent.google.com",
+})
+MAX_MEDIA_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_IMAGE_UPLOAD_BYTES = MAX_MEDIA_UPLOAD_BYTES
+_SCOTTY_BLOB_TTL_SECONDS = 6 * 3600
+_SCOTTY_BLOB_MAX_ENTRIES = 256
+_SCOTTY_CACHE_LOCK = threading.Lock()
+_SCOTTY_BLOB_CACHE: dict[tuple[str, str, str], tuple[str, float]] = {}
+_MEDIA_MIME_EXT: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+    "image/avif": ".avif",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/svg+xml": ".svg",
+    "image/x-icon": ".ico",
+    "image/vnd.microsoft.icon": ".ico",
+    "image/tiff": ".tiff",
+    "application/pdf": ".pdf",
+}
 DEFAULT_TIMEZONE = _detect_local_timezone()
 GQL_SUB_SIGNATURE = "2//jkyLeqbh5nmFyM/1TSaWdaQv9jYNtCq858xN60Xi+M="
 GQL_OPERATION_NAME = "graphqlSubscriptionChatTransportSubscription"
@@ -1622,6 +1656,587 @@ def run_curl_request(
     return http_status, eff_url, body_text
 
 
+class ScottyUploadError(RuntimeError):
+    """Scotty 媒体上传失败异常（保留 HTTP 状态码以便区分鉴权与上游错误）。"""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def sniff_media_mime(data: bytes, fallback: str = "", *, allow_pdf: bool = False) -> str:
+    """根据文件魔数识别常见图片（及可选 PDF）MIME 类型。"""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    if data.startswith(b"\x00\x00\x01\x00"):
+        return "image/x-icon"
+    if data.startswith((b"II*\x00", b"MM\x00*")):
+        return "image/tiff"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        brand = data[8:12]
+        if brand in (b"avif", b"avis"):
+            return "image/avif"
+        if brand in (b"heic", b"heix", b"hevc", b"mif1", b"hevx"):
+            return "image/heic"
+        if brand == b"msf1":
+            return "image/heif"
+    if allow_pdf and data.startswith(b"%PDF-"):
+        return "application/pdf"
+    head = data[:512].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    if head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in head):
+        return "image/svg+xml"
+    fb = fallback.split(";", 1)[0].strip().lower()
+    if fb == "image/jpg":
+        fb = "image/jpeg"
+    if fb.startswith("image/"):
+        return fb
+    if allow_pdf and fb == "application/pdf":
+        return fb
+    return ""
+
+
+def sniff_image_mime(data: bytes, fallback: str = "") -> str:
+    """根据文件魔数识别常见图片 MIME 类型。"""
+    return sniff_media_mime(data, fallback=fallback, allow_pdf=False)
+
+
+def _normalize_media_filename(filename: str, norm_mime: str) -> str:
+    ext = _MEDIA_MIME_EXT.get(norm_mime, ".pdf" if norm_mime == "application/pdf" else ".png")
+    fname = Path(str(filename or "").strip()).name
+    if not fname:
+        base = "document" if norm_mime == "application/pdf" else "image"
+        return f"{base}{ext}"
+    if "." not in fname:
+        return f"{fname}{ext}"
+    return fname
+
+
+def decode_base64_media(
+    b64_data: str,
+    mime_type: str = "",
+    filename: str = "",
+    *,
+    allow_pdf: bool = False,
+    require_magic: bool = False,
+) -> dict[str, Any]:
+    """校验并解码 Base64 图片/PDF 数据（兼容 URL-safe base64、缺失 `=` padding 与内嵌 data: URI）。"""
+    raw_str = str(b64_data or "").strip()
+    if raw_str.lower().startswith("data:") and "," in raw_str:
+        return parse_media_data_uri(raw_str, filename=filename, allow_pdf=allow_pdf)
+    cleaned = re.sub(r"\s+", "", raw_str)
+    if not cleaned:
+        raise ValueError("Media base64 payload is empty.")
+    if "-" in cleaned or "_" in cleaned:
+        cleaned = cleaned.replace("-", "+").replace("_", "/")
+    pad_rem = (-len(cleaned)) % 4
+    if pad_rem:
+        cleaned += "=" * pad_rem
+    try:
+        raw = base64.b64decode(cleaned, validate=True)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"Invalid base64 media data: {exc}") from exc
+    if not raw:
+        raise ValueError("Decoded media payload is empty.")
+    if len(raw) > MAX_MEDIA_UPLOAD_BYTES:
+        raise ValueError(f"Media exceeds {MAX_MEDIA_UPLOAD_BYTES // (1024 * 1024)} MB limit.")
+    norm_mime = sniff_media_mime(raw, fallback="" if require_magic else mime_type, allow_pdf=allow_pdf)
+    if not norm_mime:
+        kind_lbl = "media" if allow_pdf else "image"
+        raise ValueError(f"Unsupported or unrecognized {kind_lbl} mimeType '{mime_type or 'unknown'}'.")
+    fname = _normalize_media_filename(filename, norm_mime)
+    return {"data": raw, "mime_type": norm_mime, "filename": fname}
+
+
+def decode_base64_image(b64_data: str, mime_type: str = "", filename: str = "") -> dict[str, Any]:
+    """校验并解码 Base64 图片数据，返回标准媒体描述字典。"""
+    return decode_base64_media(b64_data, mime_type=mime_type, filename=filename, allow_pdf=False)
+
+
+def parse_media_data_uri(uri: str, *, filename: str = "", allow_pdf: bool = False) -> dict[str, Any]:
+    """解析 data:image/...;base64,...（及可选 application/pdf）URI。"""
+    raw_uri = str(uri or "").strip()
+    if not raw_uri.lower().startswith("data:") or "," not in raw_uri:
+        raise ValueError("Invalid data URI for media.")
+    header, payload = raw_uri[5:].split(",", 1)
+    parts = [p.strip() for p in header.split(";") if p.strip()]
+    mime = parts[0].lower() if parts and "/" in parts[0] else ""
+    is_b64 = any(p.lower() == "base64" for p in parts[1:])
+    if is_b64:
+        return decode_base64_media(payload, mime_type=mime, filename=filename, allow_pdf=allow_pdf)
+    if mime == "image/svg+xml":
+        raw = urllib.parse.unquote_to_bytes(payload)
+        if not raw or len(raw) > MAX_MEDIA_UPLOAD_BYTES:
+            raise ValueError("SVG image payload is empty or exceeds size limit.")
+        fname = _normalize_media_filename(filename or "image.svg", mime)
+        return {"data": raw, "mime_type": mime, "filename": fname}
+    raise ValueError("Only base64-encoded data:image/... URIs are supported.")
+
+
+def parse_image_data_uri(uri: str, *, filename: str = "") -> dict[str, Any]:
+    """解析 data:image/...;base64,... URI。"""
+    return parse_media_data_uri(uri, filename=filename, allow_pdf=False)
+
+
+def _split_http_headers_and_body(raw_text: str) -> tuple[dict[str, str], str]:
+    rest = raw_text
+    headers: dict[str, str] = {}
+    while rest.startswith("HTTP/"):
+        sep = "\r\n\r\n" if "\r\n\r\n" in rest else ("\n\n" if "\n\n" in rest else "")
+        if not sep:
+            break
+        head_block, _, rest = rest.partition(sep)
+        lines = head_block.splitlines()
+        status_line = lines[0] if lines else ""
+        parsed_hdrs: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                parsed_hdrs[k.strip().lower()] = v.strip()
+        headers = parsed_hdrs
+        if " 100 " not in status_line:
+            break
+    return headers, rest
+
+
+def _resolve_public_https_ip(host: str, port: int) -> str:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Failed to resolve media host '{host}': {exc}") from exc
+    chosen = ""
+    for info in infos:
+        addr = str(info[4][0]).split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(addr)
+        mapped = getattr(ip_obj, "ipv4_mapped", None)
+        check_ip = mapped if mapped is not None else ip_obj
+        if (
+            check_ip.is_private
+            or check_ip.is_loopback
+            or check_ip.is_link_local
+            or check_ip.is_multicast
+            or check_ip.is_reserved
+            or check_ip.is_unspecified
+        ):
+            raise ValueError(f"Refusing non-public media host address for '{host}'.")
+        if not chosen:
+            chosen = addr
+    if not chosen:
+        raise ValueError(f"No usable IP address resolved for '{host}'.")
+    return chosen
+
+
+def fetch_https_media(
+    url: str,
+    *,
+    mime_type: str = "",
+    filename: str = "",
+    timeout: int = 20,
+    allow_pdf: bool = False,
+) -> dict[str, Any]:
+    """安全拉取公网 HTTPS 图片/PDF（校验公网 IP 并固定 --resolve 防 SSRF 与 DNS 重绑定）。"""
+    cur_url = str(url or "").strip()
+    conn_to = min(_get_effective_connect_timeout(), max(1, int(timeout)))
+    for _ in range(4):
+        parsed = urllib.parse.urlparse(cur_url)
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            raise ValueError("Only https:// media URLs are supported.")
+        host = parsed.hostname
+        port = parsed.port or 443
+        pinned_ip = _resolve_public_https_ip(host, port)
+        resolve_entry = f"{host}:{port}:[{pinned_ip}]" if ":" in pinned_ip else f"{host}:{port}:{pinned_ip}"
+
+        with tempfile.TemporaryDirectory(prefix="agx_img_") as tmpdir:
+            try:
+                os.chmod(tmpdir, 0o700)
+            except OSError:
+                pass
+            tdir = Path(tmpdir)
+            hdr_path = tdir / "headers.txt"
+            out_path = tdir / "body.bin"
+            cfg_lines = [
+                f'url = "{_curl_cfg_escape(cur_url)}"',
+                f'user-agent = "{_curl_cfg_escape(_get_effective_user_agent())}"',
+                'proto = "=https"',
+                f'resolve = "{_curl_cfg_escape(resolve_entry)}"',
+                f"connect-timeout = {conn_to}",
+                f"max-time = {int(timeout)}",
+                f"max-filesize = {MAX_MEDIA_UPLOAD_BYTES}",
+                f'dump-header = "{_curl_cfg_escape(str(hdr_path))}"',
+                f'output = "{_curl_cfg_escape(str(out_path))}"',
+                'write-out = "\\n__HTTP_STATUS__:%{http_code}"',
+            ]
+            proxy_url = _get_configured_proxy()
+            if proxy_url:
+                cfg_lines.append(f'proxy = "{_curl_cfg_escape(proxy_url)}"')
+            proc = subprocess.run(
+                ["curl", "-sS", "-K", "-"],
+                input=("\n".join(cfg_lines) + "\n").encode("utf-8"),
+                capture_output=True,
+                timeout=timeout + 5,
+            )
+            if proc.returncode != 0:
+                err = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit code {proc.returncode}"
+                raise ValueError(f"Failed to fetch media URL: {err}")
+            stdout_txt = proc.stdout.decode("utf-8", errors="replace")
+            status = stdout_txt.rpartition("__HTTP_STATUS__:")[2].strip() if "__HTTP_STATUS__:" in stdout_txt else ""
+            hdr_txt = hdr_path.read_text(encoding="utf-8", errors="replace") if hdr_path.exists() else ""
+            hdrs, _ = _split_http_headers_and_body(hdr_txt + "\r\n\r\n")
+            if status in ("301", "302", "303", "307", "308"):
+                loc = hdrs.get("location", "").strip()
+                if not loc:
+                    raise ValueError(f"Media URL returned redirect {status} without Location.")
+                cur_url = urllib.parse.urljoin(cur_url, loc)
+                continue
+            if status != "200":
+                raise ValueError(f"Failed to fetch media URL (HTTP {status or 'unknown'}).")
+            raw = out_path.read_bytes() if out_path.exists() else b""
+            if not raw or len(raw) > MAX_MEDIA_UPLOAD_BYTES:
+                raise ValueError("Fetched media is empty or exceeds size limit.")
+            ct = hdrs.get("content-type", "") or mime_type
+            norm_mime = sniff_media_mime(raw, fallback=ct, allow_pdf=allow_pdf)
+            if not norm_mime:
+                raise ValueError(f"Fetched URL did not return a supported media type (Content-Type: {ct or 'unknown'}).")
+            raw_url_name = Path(urllib.parse.unquote(parsed.path)).name
+            fname = _normalize_media_filename(filename or raw_url_name, norm_mime)
+            return {"data": raw, "mime_type": norm_mime, "filename": fname}
+    raise ValueError("Too many redirects while fetching media URL.")
+
+
+def fetch_https_image(url: str, *, mime_type: str = "", filename: str = "", timeout: int = 20) -> dict[str, Any]:
+    """安全拉取公网 HTTPS 图片。"""
+    return fetch_https_media(url, mime_type=mime_type, filename=filename, timeout=timeout, allow_pdf=False)
+
+
+def resolve_media_source(
+    url_or_data: str,
+    *,
+    mime_type: str = "",
+    filename: str = "",
+    allow_pdf: bool = False,
+    defer_remote_fetch: bool = False,
+) -> dict[str, Any]:
+    """统一解析 data:... URI、公网 https:// URL 或带魔数头的裸 Base64 媒体数据。"""
+    src = str(url_or_data or "").strip()
+    if not src:
+        raise ValueError("Media source URL or data URI is empty.")
+    low = src.lower()
+    if low.startswith("data:"):
+        return parse_media_data_uri(src, filename=filename, allow_pdf=allow_pdf)
+    if low.startswith("https://"):
+        parsed = urllib.parse.urlparse(src)
+        if not parsed.hostname:
+            raise ValueError("Invalid https:// media URL: missing hostname.")
+        if defer_remote_fetch:
+            guess_mime = (mime_type or "").split(";", 1)[0].strip().lower()
+            if not guess_mime:
+                ext_l = Path(urllib.parse.unquote(parsed.path)).suffix.lower()
+                guess_mime = "application/pdf" if (allow_pdf and ext_l == ".pdf") else "image/png"
+            raw_url_name = Path(urllib.parse.unquote(parsed.path)).name
+            fname = _normalize_media_filename(filename or raw_url_name, guess_mime)
+            return {"deferred_url": src, "data": b"", "mime_type": guess_mime, "filename": fname}
+        return fetch_https_media(src, mime_type=mime_type, filename=filename, allow_pdf=allow_pdf)
+    if "://" not in src[:24]:
+        try:
+            return decode_base64_media(
+                src,
+                mime_type=mime_type,
+                filename=filename,
+                allow_pdf=allow_pdf,
+                require_magic=not bool(mime_type),
+            )
+        except ValueError:
+            pass
+    raise ValueError("Only data:image/...;base64,... or https:// image URLs are supported.")
+
+
+def resolve_image_source(
+    url_or_data: str,
+    *,
+    mime_type: str = "",
+    filename: str = "",
+    defer_remote_fetch: bool = False,
+) -> dict[str, Any]:
+    """统一解析 data:image/... URI 或公网 https:// 图片 URL。"""
+    return resolve_media_source(
+        url_or_data,
+        mime_type=mime_type,
+        filename=filename,
+        allow_pdf=False,
+        defer_remote_fetch=defer_remote_fetch,
+    )
+
+
+def _resolve_upload_target(state: dict[str, Any]) -> tuple[str, str, str]:
+    raw_url = str(state.get("upload_url") or DEFAULT_UPLOAD_URL).strip()
+    parsed = urllib.parse.urlparse(raw_url)
+    host = (parsed.hostname or "").lower()
+    upload_url = raw_url if (parsed.scheme == "https" and host in _ALLOWED_UPLOAD_HOSTS) else DEFAULT_UPLOAD_URL
+    feed = str(state.get("upload_feed") or DEFAULT_UPLOAD_FEED).strip() or DEFAULT_UPLOAD_FEED
+    pctx = str(state.get("upload_pctx") or DEFAULT_UPLOAD_PCTX).strip() or DEFAULT_UPLOAD_PCTX
+    return upload_url, feed, pctx
+
+
+def infer_bg3_file_type(mime_type: str, filename: str = "") -> str:
+    """对齐 BG3 前端 V(mimeType, fileName) 映射为 FILE_TYPE_* 枚举。"""
+    mime = str(mime_type or "").split(";", 1)[0].strip().lower()
+    if mime.startswith("image/"):
+        return "FILE_TYPE_IMAGE"
+    if mime == "application/pdf":
+        return "FILE_TYPE_PDF"
+    if mime.startswith("audio/"):
+        return "FILE_TYPE_AUDIO"
+    if mime.startswith("video/"):
+        return "FILE_TYPE_VIDEO"
+    if mime == "application/json":
+        return "FILE_TYPE_JSON"
+    if mime.startswith("text/"):
+        return "FILE_TYPE_TEXT"
+    ext = Path(filename or "").suffix.lower()
+    if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".heic", ".heif", ".svg", ".ico", ".tiff"):
+        return "FILE_TYPE_IMAGE"
+    if ext == ".pdf":
+        return "FILE_TYPE_PDF"
+    return "FILE_TYPE_UNKNOWN"
+
+
+def _scotty_account_cache_key(state: dict[str, Any], cookie_str: str) -> str:
+    ident = str(state.get("gaia_id") or state.get("email") or cookie_str or "").strip()
+    if not ident:
+        return ""
+    return hashlib.sha256(ident.encode("utf-8")).hexdigest()[:16]
+
+
+def invalidate_scotty_blob_cache() -> None:
+    """清空进程内 Scotty blobId 缓存。"""
+    with _SCOTTY_CACHE_LOCK:
+        _SCOTTY_BLOB_CACHE.clear()
+
+
+def upload_scotty_blob(
+    data: bytes,
+    mime_type: str,
+    state: dict[str, Any],
+    cookie_str: str,
+    *,
+    filename: str = "image.png",
+    timeout: int = 60,
+    use_cache: bool = True,
+) -> str:
+    """通过 Google Scotty resumable upload 上传媒体字节并返回 blobId（内置账号级 SHA-256 TTL 缓存）。"""
+    if not data:
+        raise ValueError("Cannot upload empty media payload.")
+    if not cookie_str:
+        raise ScottyUploadError(401, "Missing session cookie for Scotty media upload.")
+
+    norm_mime = str(mime_type or "image/png").split(";", 1)[0].strip().lower() or "image/png"
+    acct_key = _scotty_account_cache_key(state, cookie_str)
+    data_hash = hashlib.sha256(data).hexdigest()
+    cache_key = (acct_key, data_hash, norm_mime)
+    now_mono = time.monotonic()
+
+    if use_cache and acct_key:
+        with _SCOTTY_CACHE_LOCK:
+            cached = _SCOTTY_BLOB_CACHE.get(cache_key)
+            if cached is not None:
+                cached_blob, exp_ts = cached
+                if now_mono < exp_ts and cached_blob:
+                    return cached_blob
+                _SCOTTY_BLOB_CACHE.pop(cache_key, None)
+
+    upload_url, feed, pctx = _resolve_upload_target(state)
+    eff_origin = _get_origin()
+    base_hdrs = [
+        f"Origin: {eff_origin}",
+        f"Referer: {eff_origin}/",
+        f"Push-ID: {feed}",
+        f"X-Tenant-Id: {DEFAULT_UPLOAD_TENANT}",
+        f"Cookie: {cookie_str}",
+    ]
+    if pctx:
+        base_hdrs.append(f"X-Client-Pctx: {pctx}")
+
+    start_hdrs = base_hdrs + [
+        "X-Goog-Upload-Command: start",
+        "X-Goog-Upload-Protocol: resumable",
+        f"X-Goog-Upload-Header-Content-Length: {len(data)}",
+        f"X-Goog-Upload-Header-Content-Type: {norm_mime}",
+    ]
+    st1, _, raw1 = run_curl_request(
+        url=upload_url,
+        method="POST",
+        headers=start_hdrs,
+        body=b"",
+        include_headers=True,
+        timeout=min(30, max(5, int(timeout))),
+        with_meta=True,
+        https_only=True,
+    )
+    hdrs1, body1 = _split_http_headers_and_body(raw1)
+    if st1 != "200":
+        code1 = int(st1) if st1.isdigit() else 502
+        raise ScottyUploadError(code1, f"Scotty upload init failed (HTTP {st1 or 'unknown'}): {body1[:240]}")
+    session_url = hdrs1.get("x-goog-upload-url") or hdrs1.get("location") or ""
+    if not session_url.startswith("https://"):
+        raise ScottyUploadError(502, "Scotty upload init did not return a valid HTTPS upload URL.")
+
+    chunk_size = 2 * 1024 * 1024
+    offset = 0
+    final_hdrs: dict[str, str] = {}
+    final_body = ""
+    while offset < len(data):
+        end = min(offset + chunk_size, len(data))
+        is_last = end >= len(data)
+        cmd = "upload, finalize" if is_last else "upload"
+        chunk_hdrs = base_hdrs + [
+            f"X-Goog-Upload-Command: {cmd}",
+            f"X-Goog-Upload-Offset: {offset}",
+            f"Content-Type: {norm_mime}",
+        ]
+        st2, _, raw2 = run_curl_request(
+            url=session_url,
+            method="POST",
+            headers=chunk_hdrs,
+            body=data[offset:end],
+            include_headers=True,
+            timeout=max(10, int(timeout)),
+            with_meta=True,
+            https_only=True,
+        )
+        hdrs2, body2 = _split_http_headers_and_body(raw2)
+        if st2 != "200":
+            code2 = int(st2) if st2.isdigit() else 502
+            raise ScottyUploadError(code2, f"Scotty chunk upload failed at offset {offset} (HTTP {st2 or 'unknown'}): {body2[:240]}")
+        offset = end
+        final_hdrs, final_body = hdrs2, body2
+        if hdrs2.get("x-goog-upload-status", "").lower() == "final":
+            break
+
+    blob_id = (
+        final_hdrs.get("x-goog-upload-header-blob-id")
+        or final_hdrs.get("x-goog-upload-blob-id")
+        or final_hdrs.get("x-goog-upload-id")
+        or ""
+    ).strip()
+    if not blob_id and final_body.strip():
+        try:
+            parsed = json.loads(final_body)
+            if isinstance(parsed, dict):
+                for k in ("blobId", "scottyBlobId", "blob_ref", "blobRef", "id"):
+                    val = parsed.get(k)
+                    if isinstance(val, str) and val.strip():
+                        blob_id = val.strip()
+                        break
+        except json.JSONDecodeError:
+            blob_id = final_body.strip()
+    if not blob_id:
+        raise ScottyUploadError(502, "Scotty upload completed without returning a blobId.")
+
+    if use_cache and acct_key:
+        with _SCOTTY_CACHE_LOCK:
+            if len(_SCOTTY_BLOB_CACHE) >= _SCOTTY_BLOB_MAX_ENTRIES:
+                expired_keys = [k for k, (_, exp) in _SCOTTY_BLOB_CACHE.items() if now_mono >= exp]
+                for k in expired_keys:
+                    _SCOTTY_BLOB_CACHE.pop(k, None)
+                while len(_SCOTTY_BLOB_CACHE) >= _SCOTTY_BLOB_MAX_ENTRIES:
+                    oldest_key = next(iter(_SCOTTY_BLOB_CACHE))
+                    _SCOTTY_BLOB_CACHE.pop(oldest_key, None)
+            _SCOTTY_BLOB_CACHE[cache_key] = (blob_id, time.monotonic() + _SCOTTY_BLOB_TTL_SECONDS)
+
+    return blob_id
+
+
+def _try_auto_refresh_session(state: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """尝试从已绑定的本机 Chrome 或 CDP Profile 自动续期 Google 会话 Cookie。"""
+    try:
+        import chrome_cookie as _cc
+
+        ref_ok, new_ck, new_st = _cc.try_auto_refresh_from_chrome(state)
+        if ref_ok and new_ck:
+            return True, new_ck, new_st
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import cdp_cookie as _cdp  # type: ignore[import-not-found]
+
+        ref_ok2, new_ck2, new_st2 = _cdp.try_auto_refresh_from_cdp(state)
+        if ref_ok2 and new_ck2:
+            return True, new_ck2, new_st2
+    except Exception:  # noqa: BLE001
+        pass
+    return False, "", {}
+
+
+def upload_media_attachments(
+    media_items: list[dict[str, Any]],
+    state: dict[str, Any],
+    cookie_str: str,
+    *,
+    timeout: int = 60,
+) -> list[dict[str, Any]]:
+    """批量上传媒体项并构造 BG3 query.attachments 列表（401/403 时尝试自动续期会话重试一次）。"""
+    if not media_items:
+        return []
+    if not cookie_str:
+        raise ScottyUploadError(401, "Missing session cookie for Scotty media upload.")
+
+    def _upload_all(cur_state: dict[str, Any], cur_cookie: str, *, use_cache: bool = True) -> list[dict[str, Any]]:
+        def _one(item: dict[str, Any]) -> dict[str, Any]:
+            if "blob" in item and "name" in item:
+                return item
+            resolved = item
+            if not resolved.get("data") and resolved.get("deferred_url"):
+                resolved = fetch_https_media(
+                    str(resolved["deferred_url"]),
+                    mime_type=str(resolved.get("mime_type") or ""),
+                    filename=str(resolved.get("filename") or ""),
+                    timeout=min(30, max(10, int(timeout))),
+                    allow_pdf=True,
+                )
+            mime = str(resolved.get("mime_type") or "image/png")
+            fname = str(resolved.get("filename") or "image.png")
+            blob_id = upload_scotty_blob(
+                resolved["data"],
+                mime,
+                cur_state,
+                cur_cookie,
+                filename=fname,
+                timeout=timeout,
+                use_cache=use_cache,
+            )
+            return {
+                "name": fname,
+                "blob": {
+                    "fileType": infer_bg3_file_type(mime, fname),
+                    "mimeType": mime,
+                    "blobId": blob_id,
+                },
+            }
+
+        if len(media_items) == 1:
+            return [_one(media_items[0])]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(media_items))) as pool:
+            return list(pool.map(_one, media_items))
+
+    try:
+        return _upload_all(state, cookie_str, use_cache=True)
+    except ScottyUploadError as exc:
+        if exc.status_code in (401, 403):
+            ref_ok, new_ck, new_st = _try_auto_refresh_session(state)
+            if ref_ok and new_ck:
+                state.update(new_st)
+                invalidate_scotty_blob_cache()
+                return _upload_all(state, new_ck, use_cache=False)
+        raise
+
+
 def run_curl(args: list[str], timeout: int = 30) -> str:
     """执行系统 curl 命令并返回 stdout 文本（兼容直传参数调用）。"""
     cmd = ["curl"] + args
@@ -2405,6 +3020,9 @@ def perform_sync(
         "account_locale": account_locale,
         "rpc_prefix": rpc_prefix,
         "pa_host": str(wiz.get("GK6dn") or _get_effective_pa_host()).rstrip("/"),
+        "upload_url": str(wiz.get("h1eoVe") or DEFAULT_UPLOAD_URL).strip(),
+        "upload_feed": str(wiz.get("qKIAYe") or DEFAULT_UPLOAD_FEED).strip(),
+        "upload_pctx": str(wiz.get("Ylro7b") or DEFAULT_UPLOAD_PCTX).strip(),
         "graphql_xsrf": graphql_xsrf,
         "flags": flags_dict,
         "cookie_health": health,
@@ -2551,6 +3169,7 @@ def build_graphql_payloads(
     turn_id: str,
     args: argparse.Namespace,
     state: dict[str, Any],
+    attachments: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """构造方案 A 与方案 B 共享的 request、variables 与解析后的模型/effort 元数据。"""
     defaults = get_effective_defaults(state)
@@ -2583,8 +3202,11 @@ def build_graphql_payloads(
     is_agent_chat = bool(feature_enum)
 
     identifiers = build_identifiers(args, state)
+    query_obj: dict[str, Any] = {"text": prompt, "isZeroStatePrompt": False}
+    if attachments:
+        query_obj["attachments"] = list(attachments)
     req_obj: dict[str, Any] = {
-        "query": {"text": prompt, "isZeroStatePrompt": False},
+        "query": query_obj,
         "enableTokenStreaming": True,
         "disableQuiz": False,
         "clientCapabilities": ["AST", "MULTI_MODE_PICKER"],
@@ -4287,6 +4909,7 @@ def chat_http_mode(
     interactive: bool = False,
     thinking_mode: str = "",
     result_out: dict[str, Any] | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> int:
     """方案 A：通过 BG3 GraphQL HTTP executeSubscription 单条 curl 发起对话（含流式输出与 400 XSRF 自动刷新重试）。"""
     turn_t0 = time.monotonic()
@@ -4294,7 +4917,7 @@ def chat_http_mode(
     markdown_mode = getattr(args, "markdown", "auto") or "auto"
     effective_thinking = thinking_mode or ("expanded" if getattr(args, "show_thoughts", False) else ("compact" if interactive else ""))
     turn_id = str(uuid.uuid4())
-    _, variables, meta = build_graphql_payloads(prompt, turn_id, args, state)
+    _, variables, meta = build_graphql_payloads(prompt, turn_id, args, state, attachments=attachments)
     body = json.dumps(
         {"querySignature": _get_effective_gql_signature(state), "variables": variables},
         ensure_ascii=False,
@@ -4472,6 +5095,7 @@ def chat_webchannel_mode(
     interactive: bool = False,
     thinking_mode: str = "",
     result_out: dict[str, Any] | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> int:
     """方案 B：通过 BG3 WebChannel JSON (/v1/executeGraphqlStream) 三步双工发起对话。"""
     turn_t0 = time.monotonic()
@@ -4488,7 +5112,7 @@ def chat_webchannel_mode(
     markdown_mode = getattr(args, "markdown", "auto") or "auto"
     effective_thinking = thinking_mode or ("expanded" if getattr(args, "show_thoughts", False) else ("compact" if interactive else ""))
     turn_id = str(uuid.uuid4())
-    req_obj, variables, meta = build_graphql_payloads(prompt, turn_id, args, state)
+    req_obj, variables, meta = build_graphql_payloads(prompt, turn_id, args, state, attachments=attachments)
     eff_locale = _get_effective_locale(state)
     ext_headers = build_ext_headers(
         bl=bl,
@@ -4880,10 +5504,12 @@ def _stream_http_raw_callback(
     timeout: int,
     on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
+    stall_timeout: float | None = None,
 ) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
     """静默、可取消、滑动空闲看门狗驱动的方案 A HTTP 订阅流（活跃思考或流式输出期间自动续期）。"""
     marker = "\n__HTTP_STATUS__:"
     idle_timeout = max(1, int(timeout or _get_effective_stream_timeout()))
+    eff_idle = min(float(idle_timeout), max(0.2, float(stall_timeout))) if stall_timeout is not None else float(idle_timeout)
     curl_max_time = max(idle_timeout * 4, MAX_STREAM_WALL_TIME)
     conn_to = min(_get_effective_connect_timeout(), idle_timeout)
     with tempfile.TemporaryDirectory(prefix="agx_stream_") as tmpdir:
@@ -4917,7 +5543,7 @@ def _stream_http_raw_callback(
         saw_terminal = False
         timed_out = False
         cancelled = False
-        idle_deadline = time.monotonic() + idle_timeout + 5
+        idle_deadline = time.monotonic() + eff_idle + (0.0 if stall_timeout is not None else 5.0)
 
         try:
             while True:
@@ -4937,7 +5563,7 @@ def _stream_http_raw_callback(
                 chunk = os.read(fd, 65536)
                 if not chunk:
                     break
-                idle_deadline = time.monotonic() + idle_timeout
+                idle_deadline = time.monotonic() + eff_idle
                 text = decoder.decode(chunk, final=False)
                 raw_chunks.append(text)
                 for it in parser.push(text):
@@ -5019,8 +5645,10 @@ def stream_gemini_turn(
     parent_response_id: str = "",
     dm: bool = False,
     timeout: int | None = None,
+    stall_timeout: float | None = None,
     allow_unauth: bool = False,
     persist_conversation: bool = True,
+    attachments: list[dict[str, Any]] | None = None,
     on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     on_event: Callable[[str, Any], None] | None = None,
     cancel_event: threading.Event | None = None,
@@ -5055,7 +5683,7 @@ def stream_gemini_turn(
         parent_response_id=parent_response_id or None,
     )
     turn_id = str(uuid.uuid4())
-    req_obj, variables, meta = build_graphql_payloads(prompt, turn_id, turn_args, local_state)
+    req_obj, variables, meta = build_graphql_payloads(prompt, turn_id, turn_args, local_state, attachments=attachments)
     if on_event is not None:
         on_event("meta", meta)
 
@@ -5106,6 +5734,7 @@ def stream_gemini_turn(
             timeout=eff_stream_to,
             on_frame=_tracked_on_frame,
             cancel_event=cancel_event,
+            stall_timeout=stall_timeout,
         )
 
         if not cancelled and _is_xsrf_400_error(http_status, body_text) and cookie_str:
@@ -5121,6 +5750,7 @@ def stream_gemini_turn(
                     timeout=eff_stream_to,
                     on_frame=_tracked_on_frame,
                     cancel_event=cancel_event,
+                    stall_timeout=stall_timeout,
                 )
 
         summary = summarize_graphql_items(items, local_state, persist_conversation=persist_conversation) if items else {}
@@ -5192,8 +5822,10 @@ def stream_gemini_turn(
                         parent_response_id=parent_response_id,
                         dm=dm,
                         timeout=timeout,
+                        stall_timeout=stall_timeout,
                         allow_unauth=allow_unauth,
                         persist_conversation=persist_conversation,
+                        attachments=attachments,
                         on_frame=on_frame,
                         on_event=on_event,
                         cancel_event=cancel_event,
@@ -5210,6 +5842,7 @@ def stream_gemini_turn(
             "meta": meta,
             "elapsed": elapsed,
             "timed_out": timed_out,
+            "stall_timed_out": bool(timed_out and stall_timeout is not None),
             "cancelled": cancelled,
             "stderr_text": stderr_text,
             "raw_preview": body_text[:600],
@@ -5487,7 +6120,8 @@ def stream_gemini_turn(
                 assert proc.stdout is not None
                 fd = proc.stdout.fileno()
                 selector = _pipe_selector(fd)
-                deadline = time.monotonic() + wc_idle_to
+                eff_wc_idle = min(float(wc_idle_to), max(0.2, float(stall_timeout))) if stall_timeout is not None else float(wc_idle_to)
+                deadline = time.monotonic() + eff_wc_idle
 
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
@@ -5507,7 +6141,7 @@ def stream_gemini_turn(
                     if not chunk:
                         break
                     if not saw_terminal:
-                        deadline = time.monotonic() + wc_idle_to
+                        deadline = time.monotonic() + eff_wc_idle
                     text_chunk = utf8_decoder.decode(chunk, final=False)
                     raw_chunks.append(text_chunk)
                     buf += text_chunk
@@ -5574,6 +6208,7 @@ def stream_gemini_turn(
         "meta": meta,
         "elapsed": elapsed,
         "timed_out": timed_out,
+        "stall_timed_out": bool(timed_out and stall_timeout is not None),
         "cancelled": cancelled,
         "stderr_text": stderr_text,
         "raw_preview": "".join(raw_chunks)[:600],
@@ -6432,12 +7067,26 @@ def cmd_chat(args: argparse.Namespace) -> int:
         import interactive_support as _isup
 
         prompt, attached_files = _isup.expand_at_file_references(prompt)
-        if attached_files and not is_structured_out:
-            names = ", ".join(f"{x['ref']} ({x['bytes']}B)" for x in attached_files)
+        text_files = [x for x in attached_files if x.get("kind") not in ("image", "media")]
+        media_files = [x for x in attached_files if x.get("kind") in ("image", "media")]
+        if text_files and not is_structured_out:
+            names = ", ".join(f"{x['ref']} ({x['bytes']}B)" for x in text_files)
             print(pal.meta(f"已内联本地文件: {names}"), flush=True)
     except Exception as exc:  # noqa: BLE001
         print(pal.error(f"读取 @file 附件失败: {exc}"), file=sys.stderr)
         return 1
+
+    attachments: list[dict[str, Any]] = []
+    if media_files:
+        try:
+            attachments = upload_media_attachments(media_files, state, cookie_str)
+            cookie_str = load_cookie() or cookie_str
+            if not is_structured_out:
+                names = ", ".join(f"{x['ref']} ({x['bytes']}B)" for x in media_files)
+                print(pal.meta(f"已上传媒体附件: {names}"), flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(pal.error(f"上传媒体附件失败: {exc}"), file=sys.stderr)
+            return 1
 
     defaults = get_effective_defaults(state)
     transport = args.mode if args.mode is not None else defaults["mode"]
@@ -6494,6 +7143,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
             timeout=int(getattr(args, "timeout", None) or _get_effective_stream_timeout()),
             allow_unauth=bool(getattr(args, "allow_unauth", False)),
             persist_conversation=True,
+            attachments=attachments or None,
             on_frame=_ndjson_frame if output_fmt == "ndjson" else None,
         )
         summary = res.get("summary") or {}
@@ -6530,13 +7180,14 @@ def cmd_chat(args: argparse.Namespace) -> int:
         return 0 if payload["ok"] else 1
 
     cur_prompt = prompt
+    cur_attachments: list[dict[str, Any]] | None = attachments or None
     chrome_turn_retried = False
     while True:
         result_out: dict[str, Any] = {}
         if transport == "http":
-            rc = chat_http_mode(cur_prompt, args, state, cookie_str, result_out=result_out)
+            rc = chat_http_mode(cur_prompt, args, state, cookie_str, result_out=result_out, attachments=cur_attachments)
         else:
-            rc = chat_webchannel_mode(cur_prompt, args, state, cookie_str, result_out=result_out)
+            rc = chat_webchannel_mode(cur_prompt, args, state, cookie_str, result_out=result_out, attachments=cur_attachments)
         summary = result_out.get("summary") if isinstance(result_out, dict) else None
         if (
             rc != 0
@@ -6578,6 +7229,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
             args.parent_response_id = str(summary["responseId"])
         args.cont = False
         cur_prompt = chosen_reply
+        cur_attachments = None
         print(pal.accent("\n" + i18n.tr("❯ 已提交选择，正在继续对话…") + "\n"), flush=True)
 
 
@@ -6910,12 +7562,25 @@ class ReplSession:
             import interactive_support as _isup
 
             prompt_text, attached_files = _isup.expand_at_file_references(prompt_text)
-            if attached_files:
-                names = ", ".join(f"{x['ref']} ({x['bytes']}B)" for x in attached_files)
+            text_files = [x for x in attached_files if x.get("kind") not in ("image", "media")]
+            media_files = [x for x in attached_files if x.get("kind") in ("image", "media")]
+            if text_files:
+                names = ", ".join(f"{x['ref']} ({x['bytes']}B)" for x in text_files)
                 print(self.pal.meta(f"已内联本地文件: {names}"), flush=True)
         except Exception as exc:  # noqa: BLE001
             print(self.pal.error(f"读取 @file 附件失败: {exc}\n"))
             return 1
+
+        attachments: list[dict[str, Any]] = []
+        if media_files:
+            try:
+                attachments = upload_media_attachments(media_files, self.state, self.cookie_str)
+                self.cookie_str = load_cookie() or self.cookie_str
+                names = ", ".join(f"{x['ref']} ({x['bytes']}B)" for x in media_files)
+                print(self.pal.meta(f"已上传媒体附件: {names}"), flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print(self.pal.error(f"上传媒体附件失败: {exc}\n"))
+                return 1
 
         turn_args = argparse.Namespace(
             model=self.model,
@@ -6949,6 +7614,7 @@ class ReplSession:
                     interactive=True,
                     thinking_mode=self.thinking_mode,
                     result_out=result_out,
+                    attachments=attachments or None,
                 )
             else:
                 rc = chat_webchannel_mode(
@@ -6959,6 +7625,7 @@ class ReplSession:
                     interactive=True,
                     thinking_mode=self.thinking_mode,
                     result_out=result_out,
+                    attachments=attachments or None,
                 )
         except KeyboardInterrupt:
             print(f"\n{self.pal.warn('⊘ 已中断当前生成（会话上下文保留，可继续提问）')}\n", flush=True)

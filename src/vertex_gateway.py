@@ -40,6 +40,37 @@ DEFAULT_GW_PROJECT = "agx-local"
 DEFAULT_GW_LOCATION = "global"
 DEFAULT_GW_API_VERSION = "v1beta1"
 DEFAULT_GW_TIMEOUT = 600
+GW_TOOL_STALL_TIMEOUT = 75.0
+GW_TOOL_MAX_DRIFT_RETRIES = 2
+GW_TOOL_PRECOMMIT_CHARS = 360
+
+
+class _CompositeCancelEvent:
+    """轻量组合取消事件：同时监听下游客户端断连/stop 信号与单次尝试的漂移快切信号。"""
+
+    def __init__(self, primary: threading.Event | None, secondary: threading.Event) -> None:
+        self._primary = primary
+        self._secondary = secondary
+
+    def is_set(self) -> bool:
+        return self._secondary.is_set() or (self._primary is not None and self._primary.is_set())
+
+    def set(self) -> None:
+        self._secondary.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if self._primary is None:
+            return self._secondary.wait(timeout)
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
+        while not self.is_set():
+            rem = 0.05 if deadline is None else min(0.05, max(0.0, deadline - time.monotonic()))
+            if self._secondary.wait(rem):
+                return True
+            if self.is_set() or (deadline is not None and time.monotonic() >= deadline):
+                break
+        return self.is_set()
 
 _KEY_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
@@ -569,8 +600,23 @@ def estimate_tokens(text: str) -> int:
     return max(1, cjk_count + (other_chars + 3) // 4)
 
 
-def _extract_parts_text(parts: Any, *, skip_thoughts: bool = True) -> str:
-    """提取 Vertex AI Content.parts 中的文本，兼容 text/* inlineData，显式拒绝二进制媒体防静默丢失。"""
+TOKENS_PER_MEDIA_ATTACHMENT = 258
+
+
+def estimate_prompt_and_media_tokens(prompt_text: str, media_items: list[dict[str, Any]] | None = None) -> int:
+    """估算提示词与附带视觉/文档媒体的总输入 token 数。"""
+    base = estimate_tokens(prompt_text) if prompt_text else 1
+    return base + TOKENS_PER_MEDIA_ATTACHMENT * len(media_items or [])
+
+
+def _extract_parts_text(
+    parts: Any,
+    *,
+    skip_thoughts: bool = True,
+    media_out: list[dict[str, Any]] | None = None,
+    defer_remote_fetch: bool = False,
+) -> str:
+    """提取 Vertex AI Content.parts 中的文本与图片/PDF 媒体，兼容 text/* inlineData，显式拒绝不支持的二进制媒体。"""
     if isinstance(parts, str):
         return parts
     if not isinstance(parts, list):
@@ -585,6 +631,8 @@ def _extract_parts_text(parts: Any, *, skip_thoughts: bool = True) -> str:
         if skip_thoughts and part.get("thought") is True:
             continue
         if isinstance(part.get("text"), str):
+            if chunks and chunks[-1].startswith("[Attached ") and not chunks[-1].endswith("\n"):
+                chunks.append("\n")
             chunks.append(part["text"])
             continue
         inline = part.get("inlineData") or part.get("inline_data")
@@ -598,18 +646,60 @@ def _extract_parts_text(parts: Any, *, skip_thoughts: bool = True) -> str:
                     raise VertexApiError(400, "INVALID_ARGUMENT", f"Invalid base64 in inlineData: {exc}") from exc
                 chunks.append(f"[Attached {mime}]\n{decoded}")
                 continue
+            if mime.startswith("image/") or mime == "application/pdf" or not mime:
+                sink = media_out if media_out is not None else []
+                idx = len(sink) + 1
+                default_name = f"document_{idx}" if mime == "application/pdf" else f"image_{idx}"
+                try:
+                    media = ga.decode_base64_media(
+                        b64_data,
+                        mime_type=mime,
+                        filename=default_name,
+                        allow_pdf=True,
+                    )
+                except ValueError as exc:
+                    raise VertexApiError(400, "INVALID_ARGUMENT", str(exc)) from exc
+                sink.append(media)
+                sep = "\n" if chunks and not chunks[-1].endswith(("\n", " ", "\t")) else ""
+                tag = "Attached Document" if media["mime_type"] == "application/pdf" else "Attached Image"
+                chunks.append(f"{sep}[{tag} #{idx}: {media['filename']}]")
+                continue
             raise VertexApiError(
                 400,
                 "INVALID_ARGUMENT",
                 f"Unsupported binary inlineData mimeType '{mime or 'unknown'}': "
-                "local BG3 gateway currently supports text parts and UTF-8 text/* inlineData only.",
+                "local BG3 gateway supports text parts, UTF-8 text/*, image/*, and application/pdf inlineData.",
             )
         file_data = part.get("fileData") or part.get("file_data")
         if isinstance(file_data, dict):
+            file_uri = str(file_data.get("fileUri") or file_data.get("file_uri") or "").strip()
+            mime = str(file_data.get("mimeType") or file_data.get("mime_type") or "").strip().lower()
+            low_uri = file_uri.lower()
+            if low_uri.startswith(("data:image/", "data:application/pdf", "https://")) and (
+                not mime or mime.startswith("image/") or mime == "application/pdf"
+            ):
+                sink = media_out if media_out is not None else []
+                idx = len(sink) + 1
+                default_name = f"document_{idx}" if mime == "application/pdf" else f"image_{idx}"
+                try:
+                    media = ga.resolve_media_source(
+                        file_uri,
+                        mime_type=mime,
+                        filename=default_name,
+                        allow_pdf=True,
+                        defer_remote_fetch=defer_remote_fetch,
+                    )
+                except ValueError as exc:
+                    raise VertexApiError(400, "INVALID_ARGUMENT", str(exc)) from exc
+                sink.append(media)
+                sep = "\n" if chunks and not chunks[-1].endswith(("\n", " ", "\t")) else ""
+                tag = "Attached Document" if media["mime_type"] == "application/pdf" else "Attached Image"
+                chunks.append(f"{sep}[{tag} #{idx}: {media['filename']}]")
+                continue
             raise VertexApiError(
                 400,
                 "INVALID_ARGUMENT",
-                "fileData URI references are not supported by the local BG3 text gateway.",
+                "Only data:image/..., data:application/pdf, or https:// media fileData URI references are supported by the local BG3 gateway.",
             )
         fn_call = part.get("functionCall") or part.get("function_call")
         if isinstance(fn_call, dict):
@@ -619,28 +709,51 @@ def _extract_parts_text(parts: Any, *, skip_thoughts: bool = True) -> str:
         fn_resp = part.get("functionResponse") or part.get("function_response")
         if isinstance(fn_resp, dict):
             sep = "\n" if chunks and not chunks[-1].endswith("\n") else ""
-            chunks.append(f"{sep}[FunctionResponse] {json.dumps(fn_resp, ensure_ascii=False)}\n")
+            nested_parts = fn_resp.get("parts")
+            clean_fn_resp = {k: v for k, v in fn_resp.items() if k != "parts"} if isinstance(nested_parts, list) else fn_resp
+            chunks.append(f"{sep}[FunctionResponse] {json.dumps(clean_fn_resp, ensure_ascii=False)}\n")
+            if isinstance(nested_parts, list) and nested_parts:
+                nested_txt = _extract_parts_text(
+                    nested_parts,
+                    skip_thoughts=skip_thoughts,
+                    media_out=media_out,
+                    defer_remote_fetch=defer_remote_fetch,
+                )
+                if nested_txt:
+                    chunks.append(f"{nested_txt}\n")
             continue
     return "".join(chunks)
 
 
-def vertex_contents_to_prompt(
+def vertex_contents_to_prompt_and_media(
     body: dict[str, Any],
     *,
     tool_directive: str = "",
-) -> str:
-    """将 Vertex AI 请求体 (systemInstruction + contents + generationConfig + tools) 转换为发往 BG3 的提示词。"""
+    defer_remote_fetch: bool = False,
+) -> tuple[str, list[dict[str, Any]]]:
+    """将 Vertex AI 请求体转换为 (BG3 提示词, 待上传媒体列表)。"""
     if not isinstance(body, dict):
         raise VertexApiError(400, "INVALID_ARGUMENT", "Request body must be a JSON object.")
 
+    media_items: list[dict[str, Any]] = []
     sys_instr_obj = body.get("systemInstruction") or body.get("system_instruction")
     sys_text = ""
     if isinstance(sys_instr_obj, str):
         sys_text = sys_instr_obj.strip()
     elif isinstance(sys_instr_obj, dict):
-        sys_text = _extract_parts_text(sys_instr_obj.get("parts"), skip_thoughts=True).strip()
+        sys_text = _extract_parts_text(
+            sys_instr_obj.get("parts"),
+            skip_thoughts=True,
+            media_out=media_items,
+            defer_remote_fetch=defer_remote_fetch,
+        ).strip()
     elif isinstance(sys_instr_obj, list):
-        sys_text = _extract_parts_text(sys_instr_obj, skip_thoughts=True).strip()
+        sys_text = _extract_parts_text(
+            sys_instr_obj,
+            skip_thoughts=True,
+            media_out=media_items,
+            defer_remote_fetch=defer_remote_fetch,
+        ).strip()
 
     raw_contents = body.get("contents")
     if isinstance(raw_contents, dict):
@@ -665,10 +778,17 @@ def vertex_contents_to_prompt(
             continue
         if not isinstance(item, dict):
             continue
-        role = str(item.get("role") or "user").strip().lower()
-        text = _extract_parts_text(item.get("parts"), skip_thoughts=True)
-        if text:
-            turns.append((role, text))
+        raw_role = str(item.get("role") or "user").strip().lower()
+        raw_parts = item.get("parts")
+        for seg_role, seg_parts in _split_vertex_parts_by_turn_role(raw_role, raw_parts):
+            text = _extract_parts_text(
+                seg_parts,
+                skip_thoughts=True,
+                media_out=media_items,
+                defer_remote_fetch=defer_remote_fetch,
+            )
+            if text:
+                turns.append((seg_role, text))
 
     if not turns:
         raise VertexApiError(
@@ -702,7 +822,7 @@ def vertex_contents_to_prompt(
     full_sys = "\n\n".join(part for part in (sys_text, *extra_directives) if part)
 
     if len(turns) == 1 and turns[0][0] == "user" and not full_sys:
-        return turns[0][1]
+        return turns[0][1], media_items
 
     sections: list[str] = []
     if full_sys:
@@ -711,9 +831,56 @@ def vertex_contents_to_prompt(
         sections.append(turns[0][1])
     else:
         for role, text in turns:
-            role_label = "User" if role == "user" else ("Model" if role in ("model", "assistant") else role.capitalize())
+            role_label = _format_vertex_turn_role_label(role)
             sections.append(f"[{role_label}]\n{text}")
-    return "\n\n".join(sections)
+    return "\n\n".join(sections), media_items
+
+
+def _format_vertex_turn_role_label(role: str) -> str:
+    if role == "user":
+        return "User"
+    if role in ("model", "assistant"):
+        return "Model"
+    if role in ("tool_result", "tool", "function"):
+        return "Tool Result"
+    return role.capitalize()
+
+
+def _split_vertex_parts_by_turn_role(raw_role: str, parts: Any) -> list[tuple[str, Any]]:
+    """识别并拆分 Vertex Content.parts 中的 functionResponse 轮次（兼容 agy 将 functionResponse 标记为 role='model'）。"""
+    base_role = "tool_result" if raw_role in ("function", "tool", "tool_result") else raw_role
+    if not isinstance(parts, list) or not parts:
+        return [(base_role, parts)]
+
+    substantive = [p for p in parts if not (isinstance(p, dict) and p.get("thought") is True)]
+    if not substantive:
+        return [(base_role, parts)]
+
+    def _is_fn_resp_part(p: Any) -> bool:
+        return isinstance(p, dict) and isinstance(p.get("functionResponse") or p.get("function_response"), dict)
+
+    if all(_is_fn_resp_part(p) for p in substantive):
+        return [("tool_result", parts)]
+    if not any(_is_fn_resp_part(p) for p in substantive):
+        return [(base_role, parts)]
+
+    grouped: list[tuple[str, list[Any]]] = []
+    for p in parts:
+        seg_r = "tool_result" if _is_fn_resp_part(p) else base_role
+        if grouped and grouped[-1][0] == seg_r:
+            grouped[-1][1].append(p)
+        else:
+            grouped.append((seg_r, [p]))
+    return grouped
+
+
+def vertex_contents_to_prompt(
+    body: dict[str, Any],
+    *,
+    tool_directive: str = "",
+) -> str:
+    """将 Vertex AI 请求体 (systemInstruction + contents + generationConfig + tools) 转换为发往 BG3 的提示词。"""
+    return vertex_contents_to_prompt_and_media(body, tool_directive=tool_directive)[0]
 
 
 def extract_vertex_thinking_options(
@@ -960,9 +1127,15 @@ def build_vertex_generate_response(
     return payload
 
 
-def build_usage_metadata(prompt_text: str, answer_text: str, thought_text: str = "") -> dict[str, Any]:
+def build_usage_metadata(
+    prompt_text: str,
+    answer_text: str,
+    thought_text: str = "",
+    *,
+    media_count: int = 0,
+) -> dict[str, Any]:
     """构造 Vertex AI usageMetadata 对象。"""
-    p_tok = estimate_tokens(prompt_text)
+    p_tok = estimate_tokens(prompt_text) + TOKENS_PER_MEDIA_ATTACHMENT * max(0, int(media_count))
     c_tok = estimate_tokens(answer_text)
     t_tok = estimate_tokens(thought_text) if thought_text else 0
     meta: dict[str, Any] = {
@@ -1222,7 +1395,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "Access-Control-Allow-Headers",
             "Content-Type, Authorization, x-api-key, api-key, anthropic-version, anthropic-beta, "
             "OpenAI-Beta, OpenAI-Organization, x-goog-api-key, x-goog-api-client, "
-            "x-goog-user-project, x-agx-effort, x-agx-transport, "
+            "x-goog-user-project, x-agx-effort, x-agx-transport, x-agx-feature-mode, "
             "x-agx-conversation-id",
         )
 
@@ -1282,7 +1455,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             )
 
     def _read_json_body(self) -> dict[str, Any]:
-        max_bytes = 20 * 1024 * 1024  # 20 MB 防护上限
+        max_bytes = 64 * 1024 * 1024  # 64 MB 防护上限（兼容多轮多张 Base64 图片/PDF）
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
             chunks: list[bytes] = []
@@ -1301,7 +1474,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     break
                 total += size
                 if total > max_bytes:
-                    raise VertexApiError(413, "INVALID_ARGUMENT", "Request body exceeds 20 MB limit.")
+                    raise VertexApiError(413, "INVALID_ARGUMENT", "Request body exceeds 64 MB limit.")
                 chunks.append(self.rfile.read(size))
                 self.rfile.read(2)  # CRLF
             raw_bytes = b"".join(chunks)
@@ -1427,8 +1600,11 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 model_label = str(body.get("model") or "")
                 default_model = self.server.default_model or str(cfg.get("default_model") or "")
                 self._resolve_model_with_suffix(model_label, state, default_model)
-                plan = mb.compile_anthropic_messages_to_prompt(body)
-                self._send_json(200, {"input_tokens": estimate_tokens(plan["prompt"])})
+                plan = mb.compile_anthropic_messages_to_prompt(body, defer_remote_fetch=True)
+                self._send_json(
+                    200,
+                    {"input_tokens": estimate_prompt_and_media_tokens(plan["prompt"], plan.get("media_items"))},
+                )
                 return
 
             if kind == "list_models":
@@ -1504,11 +1680,11 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if action_label == "countTokens":
                     default_model = self.server.default_model or str(cfg.get("default_model") or "")
                     self._resolve_model_with_suffix(route["model"], state, default_model)
-                    prompt = vertex_contents_to_prompt(body)
+                    prompt, media_items = vertex_contents_to_prompt_and_media(body, defer_remote_fetch=True)
                     self._send_json(
                         200,
                         {
-                            "totalTokens": estimate_tokens(prompt),
+                            "totalTokens": estimate_prompt_and_media_tokens(prompt, media_items),
                             "totalBillableCharacters": len(prompt),
                         },
                     )
@@ -1596,6 +1772,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         effort: str,
         *,
         protocol: str = "vertex",
+        has_tools: bool = False,
     ) -> tuple[str | None, str | None, str]:
         try:
             ga.resolve_effort_spec(effort)
@@ -1616,8 +1793,13 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 "INVALID_ARGUMENT",
                 f"Invalid transport '{transport}'. Supported values: http, webchannel.",
             )
-        raw_fm = (self.server.default_feature_mode or str(cfg.get("feature_mode") or "") or "").strip().lower() or None
-        feature_mode = ga._normalize_feature_mode_key(raw_fm, state) if raw_fm == "auto" else raw_fm
+        hdr_fm = (self.headers.get("x-agx-feature-mode") or "").strip().lower()
+        raw_fm = (hdr_fm or self.server.default_feature_mode or str(cfg.get("feature_mode") or "") or "").strip().lower() or None
+        if raw_fm in (None, "auto") and has_tools:
+            # 携带客户端工具定义时默认走纯对话模式 (chat)，避免模型漂移进 Gemini Web 云端 Remy 沙盒/Canvas
+            feature_mode: str | None = "chat"
+        else:
+            feature_mode = ga._normalize_feature_mode_key(raw_fm, state) if raw_fm == "auto" else raw_fm
         if feature_mode is not None and feature_mode not in ga.FEATURE_MODE_MAP:
             raise VertexApiError(
                 400,
@@ -1650,7 +1832,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         tool_directive = mb.build_tool_protocol_directive(
             v_tools, nonce=tool_nonce, mode=v_tool_mode, forced_name=v_forced_tool
         )
-        prompt = vertex_contents_to_prompt(body, tool_directive=tool_directive)
+        prompt, media_items = vertex_contents_to_prompt_and_media(body, tool_directive=tool_directive)
         default_effort = inferred_effort or self.server.default_effort or str(cfg.get("default_effort") or "")
         header_effort = (self.headers.get("x-agx-effort") or "").strip()
         effort, include_thoughts = extract_vertex_thinking_options(
@@ -1658,13 +1840,20 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             default_effort=default_effort,
             header_effort=header_effort,
         )
-        transport, feature_mode, conv_id = self._resolve_transport_and_feature(cfg, state, effort, protocol="vertex")
+        transport, feature_mode, conv_id = self._resolve_transport_and_feature(
+            cfg,
+            state,
+            effort,
+            protocol="vertex",
+            has_tools=bool(v_tools),
+        )
         stop_sequences = extract_stop_sequences(body)
         return {
             "bg3_model": bg3_model,
             "mode_id": mode_id or None,
             "canonical_model": canonical_model,
             "prompt": prompt,
+            "media_items": media_items,
             "effort": effort,
             "include_thoughts": include_thoughts,
             "transport": transport,
@@ -1674,6 +1863,44 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "tool_nonce": tool_nonce,
             "allowed_tool_names": {t["name"] for t in v_tools},
         }
+
+    def _upload_prep_attachments(
+        self,
+        prep: dict[str, Any],
+        state: dict[str, Any],
+        cookie_str: str,
+        *,
+        protocol: str = "vertex",
+    ) -> tuple[list[dict[str, Any]], str]:
+        media_items = prep.get("media_items") or []
+        if not media_items:
+            return [], cookie_str
+        if not cookie_str:
+            msg = "Gemini Agent backend is not logged in. Run `agx login` first."
+            if protocol in ("openai", "anthropic"):
+                raise mb.ProtocolApiError(protocol, 401, "authentication_error", msg)
+            raise VertexApiError(401, "UNAUTHENTICATED", msg)
+        try:
+            attachments = ga.upload_media_attachments(
+                media_items,
+                state,
+                cookie_str,
+                timeout=min(60, max(15, int(self.server.upstream_timeout))),
+            )
+            eff_cookie = ga.load_cookie() or cookie_str
+            return attachments, eff_cookie
+        except ga.ScottyUploadError as exc:
+            if exc.status_code in (401, 403):
+                if protocol in ("openai", "anthropic"):
+                    raise mb.ProtocolApiError(protocol, 401, "authentication_error", str(exc)) from exc
+                raise VertexApiError(401, "UNAUTHENTICATED", str(exc)) from exc
+            if protocol in ("openai", "anthropic"):
+                raise mb.ProtocolApiError(protocol, 502, "api_error", str(exc)) from exc
+            raise VertexApiError(502, "UNAVAILABLE", str(exc)) from exc
+        except ValueError as exc:
+            if protocol in ("openai", "anthropic"):
+                raise mb.ProtocolApiError(protocol, 400, "invalid_request_error", str(exc)) from exc
+            raise VertexApiError(400, "INVALID_ARGUMENT", str(exc)) from exc
 
     @staticmethod
     def _upstream_failed(result: dict[str, Any]) -> bool:
@@ -1688,6 +1915,208 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             return True
         return False
 
+    def _run_guarded_upstream_turn(
+        self,
+        *,
+        prompt: str,
+        state: dict[str, Any],
+        cookie_str: str,
+        bg3_model: str,
+        mode_id: str | None,
+        effort: str,
+        transport: str | None,
+        feature_mode: str | None,
+        conversation_id: str,
+        attachments: list[dict[str, Any]] | None,
+        tool_nonce: str,
+        allowed_tool_names: set[str],
+        on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """执行上游 BG3 对话回合；当请求携带客户端 tools 时启用内置代码执行快切、停滞看门狗与伪工具预算自动纠偏重试。"""
+        if not tool_nonce:
+            return ga.stream_gemini_turn(
+                prompt,
+                state,
+                cookie_str,
+                model=bg3_model,
+                mode_id=mode_id,
+                effort=effort,
+                transport=transport,
+                feature_mode=feature_mode,
+                conversation_id=conversation_id,
+                timeout=self.server.upstream_timeout,
+                allow_unauth=self.server.allow_unauth_upstream,
+                persist_conversation=False,
+                attachments=attachments,
+                on_frame=on_frame,
+                cancel_event=cancel_event,
+            )
+
+        open_tag, _ = mb.make_tool_tags(tool_nonce)
+        stall_budget = min(float(max(1, int(self.server.upstream_timeout))), GW_TOOL_STALL_TIMEOUT)
+        cur_prompt = prompt
+        committed_prefix = ""
+        last_result: dict[str, Any] = {}
+        last_drift_reason = ""
+
+        for attempt in range(GW_TOOL_MAX_DRIFT_RETRIES + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                return last_result or {"ok": False, "cancelled": True, "summary": {}}
+
+            drift_cancel = threading.Event()
+            comp_cancel = _CompositeCancelEvent(cancel_event, drift_cancel)
+            saw_code_exec = False
+            gate_released = bool(committed_prefix)
+            buffered_snap: dict[str, Any] | None = None
+            buffered_raw: dict[str, Any] = {}
+            latest_clean_attempt_text = ""
+
+            def _guarded_on_frame(snap: dict[str, Any], raw_ev: dict[str, Any]) -> None:
+                nonlocal saw_code_exec, gate_released, buffered_snap, buffered_raw, latest_clean_attempt_text
+                if on_frame is None or (cancel_event is not None and cancel_event.is_set()):
+                    return
+                raw_txt = str(snap.get("text") or "")
+                clean_txt, had_code_exec = mb.strip_builtin_code_exec_tail(raw_txt)
+                if clean_txt:
+                    latest_clean_attempt_text = clean_txt
+
+                if had_code_exec:
+                    saw_code_exec = True
+                    if gate_released:
+                        patched_snap = dict(snap)
+                        patched_snap["text"] = committed_prefix + clean_txt
+                        on_frame(patched_snap, raw_ev)
+                    else:
+                        patched_snap = dict(snap)
+                        patched_snap["text"] = ""
+                        if patched_snap.get("thoughts") or patched_snap.get("responseId"):
+                            on_frame(patched_snap, raw_ev)
+                        buffered_snap = dict(snap)
+                        buffered_snap["text"] = clean_txt
+                        buffered_raw = raw_ev
+                    drift_cancel.set()
+                    return
+
+                if not gate_released:
+                    has_envelope_start = open_tag in clean_txt
+                    safe_long_prose = (
+                        len(clean_txt) >= GW_TOOL_PRECOMMIT_CHARS
+                        and not mb.TOOL_BUDGET_DRIFT_RE.search(clean_txt)
+                        and not clean_txt.rstrip().endswith("`")
+                    )
+                    if has_envelope_start or safe_long_prose:
+                        gate_released = True
+                        buffered_snap = None
+                        out_snap = dict(snap)
+                        out_snap["text"] = committed_prefix + clean_txt
+                        on_frame(out_snap, raw_ev)
+                    else:
+                        buffered_snap = dict(snap)
+                        buffered_snap["text"] = clean_txt
+                        buffered_raw = raw_ev
+                        if snap.get("thoughts") or snap.get("responseId"):
+                            thought_only = dict(snap)
+                            thought_only["text"] = ""
+                            on_frame(thought_only, raw_ev)
+                    return
+
+                out_snap = dict(snap)
+                out_snap["text"] = committed_prefix + clean_txt
+                on_frame(out_snap, raw_ev)
+
+            res = ga.stream_gemini_turn(
+                cur_prompt,
+                state,
+                cookie_str,
+                model=bg3_model,
+                mode_id=mode_id,
+                effort=effort,
+                transport=transport,
+                feature_mode=feature_mode,
+                conversation_id=conversation_id,
+                timeout=self.server.upstream_timeout,
+                stall_timeout=stall_budget,
+                allow_unauth=self.server.allow_unauth_upstream,
+                persist_conversation=False,
+                attachments=attachments,
+                on_frame=_guarded_on_frame if on_frame is not None else None,
+                cancel_event=comp_cancel,  # type: ignore[arg-type]
+            )
+            last_result = res
+
+            if cancel_event is not None and cancel_event.is_set():
+                return res
+
+            summary = dict(res.get("summary") or {})
+            res["summary"] = summary
+            raw_final_text = str(summary.get("text") or latest_clean_attempt_text or "")
+            clean_final_text, summary_had_code_exec = mb.strip_builtin_code_exec_tail(raw_final_text)
+            if summary_had_code_exec:
+                saw_code_exec = True
+            combined_text = committed_prefix + clean_final_text
+            summary["text"] = combined_text
+
+            probe = mb.StreamingToolCallParser(tool_nonce, allowed_tool_names)
+            _, c1 = probe.feed(clean_final_text)
+            _, c2 = probe.flush()
+            has_valid_calls = bool(c1 or c2)
+
+            # 若本轮在漂移前已成功产出合法客户端工具调用信封，裁掉漂移尾部后直接视为成功交付
+            if has_valid_calls and (drift_cancel.is_set() or saw_code_exec):
+                res["ok"] = True
+                res["cancelled"] = False
+                res["timed_out"] = False
+                phases = list(summary.get("phases") or [])
+                if not phases or phases[-1] != "COMPLETED":
+                    phases.append("COMPLETED")
+                    summary["phases"] = phases
+
+            drift_reason = mb.detect_tool_drift_reason(
+                clean_final_text,
+                has_valid_tool_calls=has_valid_calls,
+                saw_builtin_code_exec=saw_code_exec,
+                stall_timed_out=bool(res.get("stall_timed_out")),
+            )
+
+            if not drift_reason:
+                if on_frame is not None and not gate_released and buffered_snap is not None:
+                    flushed_snap = dict(buffered_snap)
+                    flushed_snap["text"] = combined_text
+                    on_frame(flushed_snap, buffered_raw)
+                return res
+
+            last_drift_reason = drift_reason
+            if attempt >= GW_TOOL_MAX_DRIFT_RETRIES:
+                break
+
+            if gate_released and clean_final_text:
+                committed_prefix = combined_text
+                if not committed_prefix.endswith(("\n", " ")):
+                    committed_prefix += "\n"
+
+            cur_prompt = mb.build_tool_drift_retry_prompt(
+                prompt,
+                nonce=tool_nonce,
+                drift_reason=drift_reason,
+                already_emitted_text=committed_prefix,
+                attempt=attempt + 1,
+            )
+
+        # 重试耗尽仍发生漂移或看门狗停滞：显式标记上游失败以便返回清晰 502/504 而非交付残缺伪预算文本
+        if last_drift_reason:
+            last_result["ok"] = False
+            last_result["cancelled"] = False
+            if last_drift_reason == "stream_stall":
+                last_result["timed_out"] = True
+            else:
+                last_result["timed_out"] = False
+                last_result["stderr_text"] = (
+                    f"Upstream Gemini Web model repeatedly drifted ({last_drift_reason}) "
+                    f"after {GW_TOOL_MAX_DRIFT_RETRIES + 1} attempts."
+                )
+        return last_result
+
     def _handle_generate_content(
         self,
         route: dict[str, Any],
@@ -1697,20 +2126,22 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         cookie_str: str,
     ) -> int:
         prep = self._prepare_upstream_turn(route, body, cfg, state, cookie_str)
+        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="vertex")
+        media_count = len(prep.get("media_items") or [])
         create_time = _utc_iso_now()
-        result = ga.stream_gemini_turn(
-            prep["prompt"],
-            state,
-            cookie_str,
-            model=prep["bg3_model"],
+        result = self._run_guarded_upstream_turn(
+            prompt=prep["prompt"],
+            state=state,
+            cookie_str=cookie_str,
+            bg3_model=prep["bg3_model"],
             mode_id=prep["mode_id"],
             effort=prep["effort"],
             transport=prep["transport"],
             feature_mode=prep["feature_mode"],
             conversation_id=prep["conversation_id"],
-            timeout=self.server.upstream_timeout,
-            allow_unauth=self.server.allow_unauth_upstream,
-            persist_conversation=False,
+            attachments=attachments or None,
+            tool_nonce=prep["tool_nonce"],
+            allowed_tool_names=prep["allowed_tool_names"],
         )
         if self._upstream_failed(result):
             raise map_upstream_error_to_vertex(result)
@@ -1743,7 +2174,12 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             response_id=response_id,
             create_time=create_time,
             finish_reason="STOP",
-            usage_metadata=build_usage_metadata(prep["prompt"], answer_text, thought_text),
+            usage_metadata=build_usage_metadata(
+                prep["prompt"],
+                answer_text,
+                thought_text,
+                media_count=media_count,
+            ),
         )
         self._send_json(200, payload)
         return 200
@@ -1770,6 +2206,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         sse: bool,
     ) -> int:
         prep = self._prepare_upstream_turn(route, body, cfg, state, cookie_str)
+        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="vertex")
+        media_count = len(prep.get("media_items") or [])
         create_time = _utc_iso_now()
         response_id = f"ga_{uuid.uuid4().hex[:16]}"
         use_chunked = self.request_version >= "HTTP/1.1"
@@ -1853,19 +2291,19 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                 )
 
-        result = ga.stream_gemini_turn(
-            prep["prompt"],
-            state,
-            cookie_str,
-            model=prep["bg3_model"],
+        result = self._run_guarded_upstream_turn(
+            prompt=prep["prompt"],
+            state=state,
+            cookie_str=cookie_str,
+            bg3_model=prep["bg3_model"],
             mode_id=prep["mode_id"],
             effort=prep["effort"],
             transport=prep["transport"],
             feature_mode=prep["feature_mode"],
             conversation_id=prep["conversation_id"],
-            timeout=self.server.upstream_timeout,
-            allow_unauth=self.server.allow_unauth_upstream,
-            persist_conversation=False,
+            attachments=attachments or None,
+            tool_nonce=prep["tool_nonce"],
+            allowed_tool_names=prep["allowed_tool_names"],
             on_frame=_on_frame,
             cancel_event=cancel_event,
         )
@@ -1938,7 +2376,12 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 response_id=response_id,
                 create_time=create_time,
                 finish_reason=finish_reason,
-                usage_metadata=build_usage_metadata(prep["prompt"], full_answer, full_thought),
+                usage_metadata=build_usage_metadata(
+                    prep["prompt"],
+                    full_answer,
+                    full_thought,
+                    media_count=media_count,
+                ),
             )
         )
 
@@ -1985,7 +2428,11 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             model_inferred_effort=inferred_effort,
         )
         transport, feature_mode, conv_id = self._resolve_transport_and_feature(
-            cfg, state, plan["effort"], protocol=protocol
+            cfg,
+            state,
+            plan["effort"],
+            protocol=protocol,
+            has_tools=bool(plan.get("tools")),
         )
         return {
             **plan,
@@ -2007,24 +2454,25 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         prep = self._prepare_compat_protocol_turn(
             "openai", mb.compile_openai_chat_to_prompt, body, cfg, state, cookie_str
         )
+        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="openai")
         chat_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created_ts = int(time.time())
         canonical_model = prep["canonical_model"]
 
         if not prep["stream"]:
-            result = ga.stream_gemini_turn(
-                prep["prompt"],
-                state,
-                cookie_str,
-                model=prep["bg3_model"],
+            result = self._run_guarded_upstream_turn(
+                prompt=prep["prompt"],
+                state=state,
+                cookie_str=cookie_str,
+                bg3_model=prep["bg3_model"],
                 mode_id=prep["mode_id"],
                 effort=prep["effort"],
                 transport=prep["transport"],
                 feature_mode=prep["feature_mode"],
                 conversation_id=prep["conversation_id"],
-                timeout=self.server.upstream_timeout,
-                allow_unauth=self.server.allow_unauth_upstream,
-                persist_conversation=False,
+                attachments=attachments or None,
+                tool_nonce=prep["tool_nonce"],
+                allowed_tool_names=prep["allowed_tool_names"],
             )
             if self._upstream_failed(result):
                 raise map_upstream_error_to_vertex(result)
@@ -2060,7 +2508,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     for tc in tool_calls
                 ]
 
-            p_tok = estimate_tokens(prep["prompt"])
+            p_tok = estimate_prompt_and_media_tokens(prep["prompt"], prep.get("media_items"))
             c_tok = estimate_tokens(clean_text) + sum(estimate_tokens(tc["arguments_json"]) for tc in tool_calls)
             t_tok = estimate_tokens(thought_text) if thought_text else 0
             payload = {
@@ -2176,19 +2624,19 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if stop_filter.stopped:
                     cancel_event.set()
 
-        result = ga.stream_gemini_turn(
-            prep["prompt"],
-            state,
-            cookie_str,
-            model=prep["bg3_model"],
+        result = self._run_guarded_upstream_turn(
+            prompt=prep["prompt"],
+            state=state,
+            cookie_str=cookie_str,
+            bg3_model=prep["bg3_model"],
             mode_id=prep["mode_id"],
             effort=prep["effort"],
             transport=prep["transport"],
             feature_mode=prep["feature_mode"],
             conversation_id=prep["conversation_id"],
-            timeout=self.server.upstream_timeout,
-            allow_unauth=self.server.allow_unauth_upstream,
-            persist_conversation=False,
+            attachments=attachments or None,
+            tool_nonce=prep["tool_nonce"],
+            allowed_tool_names=prep["allowed_tool_names"],
             on_frame=_on_frame,
             cancel_event=cancel_event,
         )
@@ -2267,7 +2715,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         _emit_delta({}, finish_reason=finish_reason)
 
         if prep["include_usage"] and not client_disconnected:
-            p_tok = estimate_tokens(prep["prompt"])
+            p_tok = estimate_prompt_and_media_tokens(prep["prompt"], prep.get("media_items"))
             c_tok = estimate_tokens("".join(emitted_answer_parts)) + sum(
                 estimate_tokens(tc["arguments_json"]) for tc in tc_parser.all_calls
             )
@@ -2314,6 +2762,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         prep = self._prepare_compat_protocol_turn(
             "openai", mb.compile_openai_responses_to_prompt, body, cfg, state, cookie_str
         )
+        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="openai")
         resp_id = f"resp_{uuid.uuid4().hex[:24]}"
         created_ts = int(time.time())
         canonical_model = prep["canonical_model"]
@@ -2352,7 +2801,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     "name": tc["name"],
                     "arguments": tc["arguments_json"],
                 })
-            p_tok = estimate_tokens(prep["prompt"])
+            p_tok = estimate_prompt_and_media_tokens(prep["prompt"], prep.get("media_items"))
             c_tok = estimate_tokens(clean_text) + sum(estimate_tokens(tc["arguments_json"]) for tc in tool_calls)
             t_tok = estimate_tokens(thought_text) if thought_text else 0
             return {
@@ -2372,19 +2821,19 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             }
 
         if not prep["stream"]:
-            result = ga.stream_gemini_turn(
-                prep["prompt"],
-                state,
-                cookie_str,
-                model=prep["bg3_model"],
+            result = self._run_guarded_upstream_turn(
+                prompt=prep["prompt"],
+                state=state,
+                cookie_str=cookie_str,
+                bg3_model=prep["bg3_model"],
                 mode_id=prep["mode_id"],
                 effort=prep["effort"],
                 transport=prep["transport"],
                 feature_mode=prep["feature_mode"],
                 conversation_id=prep["conversation_id"],
-                timeout=self.server.upstream_timeout,
-                allow_unauth=self.server.allow_unauth_upstream,
-                persist_conversation=False,
+                attachments=attachments or None,
+                tool_nonce=prep["tool_nonce"],
+                allowed_tool_names=prep["allowed_tool_names"],
             )
             if self._upstream_failed(result):
                 raise map_upstream_error_to_vertex(result)
@@ -2554,19 +3003,19 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if stop_filter.stopped:
                     cancel_event.set()
 
-        result = ga.stream_gemini_turn(
-            prep["prompt"],
-            state,
-            cookie_str,
-            model=prep["bg3_model"],
+        result = self._run_guarded_upstream_turn(
+            prompt=prep["prompt"],
+            state=state,
+            cookie_str=cookie_str,
+            bg3_model=prep["bg3_model"],
             mode_id=prep["mode_id"],
             effort=prep["effort"],
             transport=prep["transport"],
             feature_mode=prep["feature_mode"],
             conversation_id=prep["conversation_id"],
-            timeout=self.server.upstream_timeout,
-            allow_unauth=self.server.allow_unauth_upstream,
-            persist_conversation=False,
+            attachments=attachments or None,
+            tool_nonce=prep["tool_nonce"],
+            allowed_tool_names=prep["allowed_tool_names"],
             on_frame=_on_frame,
             cancel_event=cancel_event,
         )
@@ -2675,24 +3124,25 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         prep = self._prepare_compat_protocol_turn(
             "anthropic", mb.compile_anthropic_messages_to_prompt, body, cfg, state, cookie_str
         )
+        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="anthropic")
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
         canonical_model = prep["canonical_model"]
-        input_toks = estimate_tokens(prep["prompt"])
+        input_toks = estimate_prompt_and_media_tokens(prep["prompt"], prep.get("media_items"))
 
         if not prep["stream"]:
-            result = ga.stream_gemini_turn(
-                prep["prompt"],
-                state,
-                cookie_str,
-                model=prep["bg3_model"],
+            result = self._run_guarded_upstream_turn(
+                prompt=prep["prompt"],
+                state=state,
+                cookie_str=cookie_str,
+                bg3_model=prep["bg3_model"],
                 mode_id=prep["mode_id"],
                 effort=prep["effort"],
                 transport=prep["transport"],
                 feature_mode=prep["feature_mode"],
                 conversation_id=prep["conversation_id"],
-                timeout=self.server.upstream_timeout,
-                allow_unauth=self.server.allow_unauth_upstream,
-                persist_conversation=False,
+                attachments=attachments or None,
+                tool_nonce=prep["tool_nonce"],
+                allowed_tool_names=prep["allowed_tool_names"],
             )
             if self._upstream_failed(result):
                 raise map_upstream_error_to_vertex(result)
@@ -2920,19 +3370,19 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 if stop_filter.stopped:
                     cancel_event.set()
 
-        result = ga.stream_gemini_turn(
-            prep["prompt"],
-            state,
-            cookie_str,
-            model=prep["bg3_model"],
+        result = self._run_guarded_upstream_turn(
+            prompt=prep["prompt"],
+            state=state,
+            cookie_str=cookie_str,
+            bg3_model=prep["bg3_model"],
             mode_id=prep["mode_id"],
             effort=prep["effort"],
             transport=prep["transport"],
             feature_mode=prep["feature_mode"],
             conversation_id=prep["conversation_id"],
-            timeout=self.server.upstream_timeout,
-            allow_unauth=self.server.allow_unauth_upstream,
-            persist_conversation=False,
+            attachments=attachments or None,
+            tool_nonce=prep["tool_nonce"],
+            allowed_tool_names=prep["allowed_tool_names"],
             on_frame=_on_frame,
             cancel_event=cancel_event,
         )

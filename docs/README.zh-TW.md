@@ -68,12 +68,12 @@ agx mcp-http token --ttl 30m                    # 簽發 30 分鐘自動失效�
 
 ```bash
 agx mcp-agent install                            # 安裝 `/gemini-web*` 下拉直選選單與 `flash_lite` Subagent 省配額轉發插件 (`agx config` 自訂代理/多帳號)
-agx gateway start --daemon                       # 本機 127.0.0.1:18080 三協議閘道 (OpenAI /v1 + Anthropic /v1/messages + Vertex + 雙向工具呼叫)
+agx gateway start --daemon                       # 本機 127.0.0.1:18080 三協議閘道 (OpenAI /v1 + Anthropic /v1/messages + Vertex + 雙向工具呼叫 + 圖片/PDF 多模態)
 agx connect --show-secrets                       # 輸出 Cursor / Cherry Studio / Cline 模型選擇器參數 (支援 opencode/codex --write)
 agx launch claude                                # 零污染隔離啟動 Claude Code / `agx launch agy` 單會話接管 `/model`
 agx                                              # 全螢幕 TUI (觸控板 DECSET 1007 捲動歷史 + 滑鼠左鍵直接拖選複製程式碼 + 即時 tok/s)
 agx resume [關鍵字]                               # 免傳 ID 搜尋接續 40~200 輪網頁對話 (/more 拉取更早歷史，Cookie 過期自動從 Chrome 續期)
-agx chat "審閱 @src/mcp_http.py"                  # 單輪 CLI (@file 內嵌文字; --output-format json)
+agx chat "審閱 @src/mcp_http.py @ui.png"          # 單輪 CLI (@file 內嵌文字並上傳圖片/PDF; --output-format json)
 agx lang zh-TW                                   # 切換介面語言 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; 支援 --lang 與 /lang 即時切換)
 ```
 

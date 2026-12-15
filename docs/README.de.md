@@ -68,12 +68,12 @@ agx mcp-http token --ttl 30m                    # 30-Minuten-Token erstellen (st
 
 ```bash
 agx mcp-agent install                            # Installiert `/gemini-web*`-Dropdown-Modellauswahl mit schlankem `flash_lite`-Subagent-Relay (`agx config` anpassbar)
-agx gateway start --daemon                       # Lokales 127.0.0.1:18080 Multi-Protokoll-Gateway (OpenAI /v1 + Anthropic /v1/messages + Vertex + Tool Calling)
+agx gateway start --daemon                       # Lokales 127.0.0.1:18080 Multi-Protokoll-Gateway (OpenAI /v1 + Anthropic /v1/messages + Vertex + Tool Calling + Bild/PDF-Multimodal)
 agx connect --show-secrets                       # Modellauswahl für Cursor / Cherry Studio / OpenCode / Codex einrichten
 agx launch claude                                # Isolierte Claude-Code- / `agx launch agy`-Sitzung mit `/model` über agx
 agx                                              # Vollbild-TUI (Trackpad-Scrollen via DECSET 1007 + Maus-Kopieren + Live-tok/s)
 agx resume [Suchwort]                            # 40–200 Web-Verlaufsrunden fortsetzen (/more + automatische Chrome-Session-Erneuerung)
-agx chat "Prüfe @src/mcp_http.py"                # Direkt-CLI (@file bettet Text ein; --output-format json)
+agx chat "Prüfe @src/mcp_http.py @ui.png"        # Direkt-CLI (@file bettet Text & Bilder/PDFs ein; --output-format json)
 agx lang de                                      # UI-Sprache wechseln (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang)
 ```
 

@@ -1230,6 +1230,24 @@ def run_interactive_picker_cli(
 AT_FILE_TOKEN_RE = re.compile(r"(?:^|(?<=\s))@([^\s\"'<>`]+)")
 MAX_AT_FILE_BYTES = 128 * 1024
 MAX_AT_TOTAL_BYTES = 256 * 1024
+MAX_AT_MEDIA_BYTES = 20 * 1024 * 1024
+MAX_AT_MEDIA_TOTAL_BYTES = 50 * 1024 * 1024
+_MEDIA_EXT_TO_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".avif": "image/avif",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    ".tiff": "image/tiff",
+    ".tif": "image/tiff",
+    ".pdf": "application/pdf",
+}
 _BLOCKED_FILE_NAMES = frozenset({
     "cookie.txt",
     "config.json",
@@ -1305,6 +1323,7 @@ def expand_at_file_references(prompt_text: str, *, cwd: str | None = None) -> tu
     attached: list[dict[str, Any]] = []
     seen_resolved: set[str] = set()
     total_bytes = 0
+    media_total_bytes = 0
     blocks: list[str] = []
 
     for m in AT_FILE_TOKEN_RE.finditer(prompt_text):
@@ -1324,20 +1343,49 @@ def expand_at_file_references(prompt_text: str, *, cwd: str | None = None) -> tu
         if real_key in seen_resolved:
             continue
         size = real_p.stat().st_size
+        ext_l = real_p.suffix.lower()
+        if ext_l in _MEDIA_EXT_TO_MIME:
+            if size <= 0:
+                raise ValueError(i18n.tr(f"@file 媒体文件为空: {raw_tok}"))
+            if size > MAX_AT_MEDIA_BYTES:
+                raise ValueError(i18n.tr(f"@file 媒体过大 ({size} 字节，上限 {MAX_AT_MEDIA_BYTES} 字节): {raw_tok}"))
+            if media_total_bytes + size > MAX_AT_MEDIA_TOTAL_BYTES:
+                raise ValueError(i18n.tr(f"@file 累计媒体体积超限（上限 {MAX_AT_MEDIA_TOTAL_BYTES} 字节）: {raw_tok}"))
+            raw_bytes = real_p.read_bytes()
+            import agx_cli as _ga
+
+            mime = (
+                _ga.sniff_media_mime(raw_bytes, fallback=_MEDIA_EXT_TO_MIME[ext_l], allow_pdf=True)
+                or _MEDIA_EXT_TO_MIME[ext_l]
+            )
+            tag_label = "Attached Document" if mime == "application/pdf" else "Attached Image"
+            blocks.append(f"[{tag_label}: {real_p.name}]")
+            seen_resolved.add(real_key)
+            media_total_bytes += size
+            attached.append({
+                "kind": "media",
+                "ref": raw_tok,
+                "path": real_key,
+                "bytes": size,
+                "filename": real_p.name,
+                "mime_type": mime,
+                "data": raw_bytes,
+            })
+            continue
         if size > MAX_AT_FILE_BYTES:
             raise ValueError(i18n.tr(f"@file 文件过大 ({size} 字节，上限 {MAX_AT_FILE_BYTES} 字节): {raw_tok}"))
         if total_bytes + size > MAX_AT_TOTAL_BYTES:
             raise ValueError(i18n.tr(f"@file 累计附件体积超限（上限 {MAX_AT_TOTAL_BYTES} 字节）: {raw_tok}"))
         raw_bytes = real_p.read_bytes()
         if b"\x00" in raw_bytes[:4096]:
-            raise ValueError(i18n.tr(f"@file 仅支持文本文件，检测到二进制内容: {raw_tok}"))
+            raise ValueError(i18n.tr(f"@file 仅支持文本文件、常见图片或 PDF，检测到二进制内容: {raw_tok}"))
         content = raw_bytes.decode("utf-8", errors="replace")
-        lang = _EXT_TO_LANG.get(real_p.suffix.lower(), "")
+        lang = _EXT_TO_LANG.get(ext_l, "")
         fence = "````" if "```" in content else "```"
         blocks.append(f"[附带本地文件: {raw_tok}]\n{fence}{lang}\n{content.rstrip()}\n{fence}")
         seen_resolved.add(real_key)
         total_bytes += size
-        attached.append({"ref": raw_tok, "path": real_key, "bytes": size})
+        attached.append({"kind": "text", "ref": raw_tok, "path": real_key, "bytes": size})
 
     if not blocks:
         return prompt_text, []

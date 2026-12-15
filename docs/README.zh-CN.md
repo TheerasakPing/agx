@@ -94,9 +94,9 @@ agx launch agy                                   # 零污染单会话接管 Anti
 
 | 兼容协议面 | Base URL | 已支持端点与 Agent 能力 |
 |---|---|---|
-| **OpenAI 兼容** | `http://127.0.0.1:18080/v1` | `GET /v1/models`、`POST /v1/chat/completions`（含 `reasoning_content` 思考流 + `tool_calls`）、`POST /v1/responses`（Codex） |
-| **Anthropic 兼容** | `http://127.0.0.1:18080` | `POST /v1/messages`（含 `thinking` + `signature_delta` + `tool_use` / `tool_result`）、`POST /v1/messages/count_tokens` |
-| **Gemini / Vertex AI** | `http://127.0.0.1:18080` | `:generateContent`、`:streamGenerateContent?alt=sse`（含 `thought` + `functionCall`）、`google-genai` SDK |
+| **OpenAI 兼容** | `http://127.0.0.1:18080/v1` | `GET /v1/models`、`POST /v1/chat/completions`（含 `reasoning_content` 思考流 + `tool_calls` + `image_url`/`file` 多模态）、`POST /v1/responses`（`input_image`/`input_file`） |
+| **Anthropic 兼容** | `http://127.0.0.1:18080` | `POST /v1/messages`（含 `thinking` + `signature_delta` + `tool_use`/`tool_result` + `image`/`document` 多模态）、`POST /v1/messages/count_tokens` |
+| **Gemini / Vertex AI** | `http://127.0.0.1:18080` | `:generateContent`、`:streamGenerateContent?alt=sse`（含 `thought` + `functionCall` + `inlineData`/`fileData` 多模态）、`google-genai` SDK |
 
 <img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **终端全屏 TUI 与单轮 CLI**
 
@@ -104,7 +104,7 @@ agx launch agy                                   # 零污染单会话接管 Anti
 agx                                              # 全屏 TUI (触控板/滚轮顺滑滚历史 + 鼠标左键直接拖选复制代码 + 实时 tok/s 测速)
 agx resume [关键词]                               # 免传 ID 搜索接续 40~200 轮网页历史聊天 (Cookie 轮换过期自动从 Chrome 续期)
 agx -r https://share.gemini.google/ExAmPlEShArE  # 直接接续分享短链 / 网页 URL / c_xxx (加 --classic 切终端原生主屏幕回滚)
-agx chat "审阅 @src/mcp_http.py"                  # 单轮对话 (@file 内联本地文本; --output-format json)
+agx chat "审阅 @src/mcp_http.py @ui.png"          # 单轮对话 (@file 内联本地文本并自动上传图片/PDF; --output-format json)
 agx lang zh-CN                                   # 切换界面语言 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; 支持 --lang 与 /lang 热切)
 ```
 

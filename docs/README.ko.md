@@ -68,13 +68,13 @@ agx mcp-http token --ttl 30m                    # 30분 자동 만료 토큰 발
 
 ```bash
 agx mcp-agent install                            # `/gemini-web*` 드롭다운 모델 직선 선택 + 경량 `flash_lite` Subagent 쿼터 절약 플러그인 설치 (`agx config` 지원)
-agx gateway start --daemon                       # 로컬 127.0.0.1:18080 다중 프로토콜 게이트웨이 (OpenAI /v1 · Anthropic /v1/messages · Vertex + 로컬 Tool Call 합성)
+agx gateway start --daemon                       # 로컬 127.0.0.1:18080 다중 프로토콜 게이트웨이 (OpenAI /v1 · Anthropic /v1/messages · Vertex + 로컬 Tool Call 합성 + 이미지/PDF 멀티모달)
 agx connect --show-secrets                       # Cursor / Cherry Studio / Cline 모델 선택기 연결 정보 (opencode/codex --write 지원)
 agx launch claude                                # 기존 로그인 오염 없이 Claude Code / `agx launch agy` `/model` 격리 실행
 agx                                              # 풀스크린 TUI (트랙패드 DECSET 1007 스크롤 + 마우스 드래그 복사 + 실시간 tok/s 속도 표시)
 agx resume [키워드]                               # ID 없이 40~200턴 웹 채팅 검색·재개 (/more 더보기 및 Chrome 세션 자동 갱신)
 agx -r https://share.gemini.google/ExAmPlEShArE  # 공유 링크 / URL / c_xxx 이어하기 (--classic 네이티브 스크롤백)
-agx chat "@src/mcp_http.py 검토"                  # 단발성 CLI (@file 인라인 첨부; --output-format json)
+agx chat "@src/mcp_http.py @ui.png 검토"          # 단발성 CLI (@file 텍스트 및 이미지/PDF 첨부; --output-format json)
 agx lang ko                                      # UI 언어 전환 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang 지원)
 ```
 
