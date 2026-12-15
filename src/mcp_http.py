@@ -99,7 +99,7 @@ def _cfg_flock() -> Iterator[None]:
         if _CFG_FLOCK_DEPTH == 0:
             lp = _cfg_lock_file()
             lp.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
+            fd = os.open(str(lp), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
             try:
                 os.chmod(lp, 0o600)
             except OSError:
@@ -603,7 +603,7 @@ class McpSessionStore:
 
 class HardenedMcpHttpServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = sys.platform != "win32"
 
     def __init__(
         self,
@@ -653,7 +653,7 @@ class HardenedMcpHttpServer(http.server.ThreadingHTTPServer):
             try:
                 ap = _audit_file()
                 ap.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(str(ap), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                fd = os.open(str(ap), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
                 try:
                     os.write(fd, line.encode("utf-8"))
                 finally:
@@ -1415,7 +1415,7 @@ def cmd_mcp_http(args: argparse.Namespace) -> int:
 
         lp = _log_file()
         lp.parent.mkdir(parents=True, exist_ok=True)
-        log_fd = os.open(str(lp), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        log_fd = os.open(str(lp), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
         try:
             os.chmod(lp, 0o600)
         except OSError:
@@ -1427,7 +1427,8 @@ def cmd_mcp_http(args: argparse.Namespace) -> int:
                     stdin=subprocess.DEVNULL,
                     stdout=log_fh,
                     stderr=log_fh,
-                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200),
+                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                    | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
                     close_fds=True,
                     env={**os.environ, "AGX_HOME": str(ga.BASE_DIR)},
                 )

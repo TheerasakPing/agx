@@ -1335,7 +1335,7 @@ def rasterize_and_persist_svg(block: SvgBlock, *, max_px: int = 640) -> dict[str
     for fp, data in ((svg_path, block.clean_svg.encode("utf-8")), (png_path, png_bytes)):
         try:
             if not fp.is_file():
-                fd = os.open(str(fp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                fd = os.open(str(fp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
                 try:
                     os.write(fd, data)
                 finally:

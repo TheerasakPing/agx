@@ -1501,7 +1501,7 @@ def export_conversation_markdown(
 
     payload_bytes = ("\n".join(lines).rstrip() + "\n").encode("utf-8")
     tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     try:
         os.write(fd, payload_bytes)
         os.fsync(fd)

@@ -716,43 +716,46 @@ class CliCdpTuiMcpIntegrationTests(_IsolatedAgxHomeTestCase):
         self.assertEqual(rc_w, 0)
         self.assertEqual(routed_mcp_accounts, ["ultra-backup"])
 
-        # 4) TUI `/account` slash command switching
+        # 4) TUI `/account` slash command switching (when optional prompt_toolkit is installed)
         import argparse
-        from prompt_toolkit.input import create_pipe_input
-        from prompt_toolkit.output import DummyOutput
-        import tui_app
+        import importlib.util
 
-        tui_ns = argparse.Namespace(
-            model=None,
-            mode_id=None,
-            effort=None,
-            mode=None,
-            feature_mode=None,
-            routing_variant_id=None,
-            think="expanded",
-            markdown="auto",
-            timeout=60,
-            allow_unauth=False,
-            conversation_id=None,
-            parent_request_id=None,
-            parent_response_id=None,
-            cont=False,
-            account=None,
-        )
-        with create_pipe_input() as pipe_in:
-            app = tui_app.GeminiTuiApp(
-                tui_ns,
-                ga._decorate_slot_state(ap.get_account_slot("plus-main")),
-                "__Secure-1PSID=ck_plus; SAPISID=sap_plus",
-                pt_input=pipe_in,
-                pt_output=DummyOutput(),
+        if importlib.util.find_spec("prompt_toolkit") is not None:
+            from prompt_toolkit.input import create_pipe_input
+            from prompt_toolkit.output import DummyOutput
+            import tui_app
+
+            tui_ns = argparse.Namespace(
+                model=None,
+                mode_id=None,
+                effort=None,
+                mode=None,
+                feature_mode=None,
+                routing_variant_id=None,
+                think="expanded",
+                markdown="auto",
+                timeout=60,
+                allow_unauth=False,
+                conversation_id=None,
+                parent_request_id=None,
+                parent_response_id=None,
+                cont=False,
+                account=None,
             )
-            self.assertEqual(app.bound_account, "")
-            self.assertTrue(app.handle_slash_command("/account list"))
-            self.assertTrue(app.handle_slash_command("/account ultra-backup"))
-            self.assertEqual(app.bound_account, "ultra-backup")
-            self.assertTrue(app.handle_slash_command("/account auto"))
-            self.assertEqual(app.bound_account, "")
+            with create_pipe_input() as pipe_in:
+                app = tui_app.GeminiTuiApp(
+                    tui_ns,
+                    ga._decorate_slot_state(ap.get_account_slot("plus-main")),
+                    "__Secure-1PSID=ck_plus; SAPISID=sap_plus",
+                    pt_input=pipe_in,
+                    pt_output=DummyOutput(),
+                )
+                self.assertEqual(app.bound_account, "")
+                self.assertTrue(app.handle_slash_command("/account list"))
+                self.assertTrue(app.handle_slash_command("/account ultra-backup"))
+                self.assertEqual(app.bound_account, "ultra-backup")
+                self.assertTrue(app.handle_slash_command("/account auto"))
+                self.assertEqual(app.bound_account, "")
 
     def test_cli_version_flag_and_posix_zombie_pid_detection(self) -> None:
         # 1) `agx --version` and `agx -V` route through `ga.main(...)` cleanly and exit 0
@@ -772,23 +775,23 @@ class CliCdpTuiMcpIntegrationTests(_IsolatedAgxHomeTestCase):
         fake_proc_state = {"status": "Name:\tpython3\nState:\tZ (zombie)\nPid:\t4242\n", "cmdline": b""}
 
         def _patched_is_dir(p: Path) -> bool:
-            if str(p) == "/proc":
+            if p.as_posix() == "/proc":
                 return True
             return orig_is_dir(p)
 
         def _patched_read_text(p: Path, *a: Any, **kw: Any) -> str:
-            if str(p) == "/proc/4242/status":
+            if p.as_posix() == "/proc/4242/status":
                 return fake_proc_state["status"]
             return orig_read_text(p, *a, **kw)
 
         def _patched_read_bytes(p: Path) -> bytes:
-            if str(p) == "/proc/4242/cmdline":
+            if p.as_posix() == "/proc/4242/cmdline":
                 return fake_proc_state["cmdline"]
             return orig_read_bytes(p)
 
         with (
             mock.patch.object(sys, "platform", "linux"),
-            mock.patch("os.waitpid", side_effect=ChildProcessError),
+            mock.patch("os.waitpid", side_effect=ChildProcessError, create=True),
             mock.patch("os.kill", return_value=None),
             mock.patch.object(Path, "is_dir", _patched_is_dir),
             mock.patch.object(Path, "read_text", _patched_read_text),
@@ -809,11 +812,35 @@ class CliCdpTuiMcpIntegrationTests(_IsolatedAgxHomeTestCase):
         fake_ps_res = subprocess.CompletedProcess(args=["ps"], returncode=0, stdout="Z+   (python3)\n", stderr="")
         with (
             mock.patch.object(sys, "platform", "darwin"),
-            mock.patch("os.waitpid", side_effect=ChildProcessError),
+            mock.patch("os.waitpid", side_effect=ChildProcessError, create=True),
             mock.patch("os.kill", return_value=None),
             mock.patch.object(subprocess, "run", return_value=fake_ps_res),
         ):
             self.assertEqual(ga.inspect_posix_pid(5353), (False, None))
+
+    def test_win32_cp936_cp1252_utf8_stdio_reconfigure_and_binary_file_integrity(self) -> None:
+        import model_bridge as mb
+
+        for legacy_enc in ("cp936", "cp1252"):
+            raw_buf = io.BytesIO()
+            wrapped = io.TextIOWrapper(raw_buf, encoding=legacy_enc, errors="strict")
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.object(sys, "stdout", wrapped),
+            ):
+                ga._configure_win32_utf8_stdio()
+                print("✓ ✦ ❯ ⊘ 中文 Unicode 测试", file=sys.stdout, flush=True)
+            self.assertEqual(wrapped.encoding.lower().replace("-", ""), "utf8")
+            self.assertIn("✓ ✦ ❯ ⊘ 中文 Unicode 测试", raw_buf.getvalue().decode("utf-8"))
+
+        # Verify CRLF backup & PNG header bytes are never corrupted by Windows O_TEXT
+        crlf_cfg = self.base_dir / "user.toml"
+        orig_raw = b"key = 'val'\r\nheader = '\x89PNG\r\n\x1a\n'\r\n"
+        crlf_cfg.write_bytes(orig_raw)
+        bak = mb._backup_file_0600(crlf_cfg)
+        self.assertIsNotNone(bak)
+        assert bak is not None
+        self.assertEqual(bak.read_bytes(), orig_raw)
 
 
 if __name__ == "__main__":

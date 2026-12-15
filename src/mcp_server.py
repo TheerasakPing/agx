@@ -115,7 +115,7 @@ def _relay_lock_path(session_key: str) -> Path:
 def _relay_flock(session_key: str) -> Iterator[str]:
     sk = normalize_relay_session_key(session_key)
     lp = _relay_lock_path(sk)
-    fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(str(lp), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
     try:
         os.chmod(lp, 0o600)
     except OSError:
@@ -165,7 +165,7 @@ def _write_relay_unlocked(session_key: str, data: dict[str, Any]) -> None:
     data["updated_at"] = _utc_now_iso()
     tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     try:
         os.write(fd, payload.encode("utf-8"))
         os.fsync(fd)
@@ -243,7 +243,7 @@ def _task_log_path(task_id: str) -> Path:
 @contextmanager
 def _task_flock(task_id: str) -> Iterator[None]:
     lp = _task_lock_path(task_id)
-    fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(str(lp), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
     try:
         os.chmod(lp, 0o600)
     except OSError:
@@ -273,7 +273,7 @@ def _write_task_unlocked(task_id: str, data: dict[str, Any]) -> None:
     p = _task_json_path(task_id)
     tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     try:
         os.write(fd, payload.encode("utf-8"))
         os.fsync(fd)
@@ -467,7 +467,7 @@ def _spawn_detached_worker(task_id: str, worker_token: str) -> int:
     """脱离当前进程组启动独立后台 Worker，不受父 stdio 进程组退出影响。"""
     script_path = ga.get_self_entrypoint_path()
     log_p = _task_log_path(task_id)
-    log_fd = os.open(str(log_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    log_fd = os.open(str(log_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     try:
         os.chmod(log_p, 0o600)
     except OSError:
@@ -481,7 +481,8 @@ def _spawn_detached_worker(task_id: str, worker_token: str) -> int:
                 stdin=subprocess.DEVNULL,
                 stdout=log_fh,
                 stderr=log_fh,
-                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200),
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
                 close_fds=True,
                 env=env,
             )

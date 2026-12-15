@@ -46,6 +46,7 @@ from typing import Any
 import i18n
 from chrome_cookie import CORE_REQUIRED_KEYS, GOOGLE_COOKIE_WHITELIST
 
+_O_BINARY = getattr(os, "O_BINARY", 0)
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_HANDSHAKE_BYTES = 16384
 MAX_WS_FRAME_BYTES = 4 * 1024 * 1024
@@ -814,7 +815,7 @@ def _launch_cdp_browser(
 
     err_fd: int | None = None
     try:
-        err_fd = os.open(str(err_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        err_fd = os.open(str(err_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o600)
         popen_kwargs["stderr"] = err_fd
     except OSError:
         err_fd = None
@@ -829,19 +830,162 @@ def _launch_cdp_browser(
                 pass
 
     if type(proc) is subprocess.Popen:
-        if sys.platform != "win32":
+        if sys.platform == "win32":
+            _attach_win32_browser_job(proc)
+        else:
             setattr(proc, "_agx_own_pgrp", True)
         setattr(proc, "_agx_stderr_file", err_file)
     return proc
 
 
+def _attach_win32_browser_job(proc: subprocess.Popen[Any]) -> None:
+    """将 Windows 浏览器根进程绑定至内核 Job Object，确保子孙进程（Crashpad/NetworkService/LevelDB）零孤儿残留。"""
+    raw_proc_h = getattr(proc, "_handle", None)
+    if sys.platform != "win32" or not raw_proc_h:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        create_job = k32.CreateJobObjectW
+        create_job.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        create_job.restype = wintypes.HANDLE
+        set_info = k32.SetInformationJobObject
+        set_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        set_info.restype = wintypes.BOOL
+        assign_job = k32.AssignProcessToJobObject
+        assign_job.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        assign_job.restype = wintypes.BOOL
+        close_h = k32.CloseHandle
+        close_h.argtypes = [wintypes.HANDLE]
+        close_h.restype = wintypes.BOOL
+
+        h_job = create_job(None, None)
+        if not h_job:
+            return
+        ext_info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        ext_info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        set_info(h_job, 9, ctypes.byref(ext_info), ctypes.sizeof(ext_info))
+        if assign_job(h_job, wintypes.HANDLE(int(raw_proc_h))):
+            setattr(proc, "_agx_win_job", int(h_job))
+        else:
+            close_h(h_job)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _close_win32_browser_job(proc: subprocess.Popen[Any], *, force_terminate: bool) -> bool:
+    """回收 Windows Job Object 内全部浏览器子孙进程并阻塞等待 ActiveProcesses 归零（NTFS 文件句柄 100% 释放）。"""
+    raw_job = getattr(proc, "_agx_win_job", 0)
+    if not raw_job:
+        return False
+    setattr(proc, "_agx_win_job", 0)
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("TotalUserTime", ctypes.c_int64),
+                ("TotalKernelTime", ctypes.c_int64),
+                ("ThisPeriodTotalUserTime", ctypes.c_int64),
+                ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+                ("TotalPageFaultCount", wintypes.DWORD),
+                ("TotalProcesses", wintypes.DWORD),
+                ("ActiveProcesses", wintypes.DWORD),
+                ("TotalTerminatedProcesses", wintypes.DWORD),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        term_job = k32.TerminateJobObject
+        term_job.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        term_job.restype = wintypes.BOOL
+        query_job = k32.QueryInformationJobObject
+        query_job.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        query_job.restype = wintypes.BOOL
+        close_h = k32.CloseHandle
+        close_h.argtypes = [wintypes.HANDLE]
+        close_h.restype = wintypes.BOOL
+
+        h_job = wintypes.HANDLE(int(raw_job))
+        try:
+            terminated = False
+            if force_terminate:
+                term_job(h_job, 1)
+                terminated = True
+            t0 = time.monotonic()
+            deadline = t0 + 3.0
+            acct = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+            while time.monotonic() < deadline:
+                if not query_job(h_job, 1, ctypes.byref(acct), ctypes.sizeof(acct), None):
+                    break
+                if int(acct.ActiveProcesses) == 0:
+                    break
+                if not terminated and (time.monotonic() - t0) >= 0.25:
+                    term_job(h_job, 1)
+                    terminated = True
+                time.sleep(0.015)
+            return True
+        finally:
+            close_h(h_job)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _cleanup_proc_stderr_file(proc: subprocess.Popen[Any] | None) -> None:
     err_f = getattr(proc, "_agx_stderr_file", None)
     if isinstance(err_f, Path):
-        try:
-            err_f.unlink(missing_ok=True)
-        except OSError:
-            pass
+        attempts = 20 if sys.platform == "win32" else 1
+        for idx in range(attempts):
+            try:
+                err_f.unlink(missing_ok=True)
+                return
+            except PermissionError:
+                if idx + 1 >= attempts:
+                    return
+                time.sleep(0.025)
+            except OSError:
+                return
 
 
 def _terminate_browser_process(
@@ -873,6 +1017,22 @@ def _terminate_browser_process(
             if proc.poll() is not None:
                 break
             time.sleep(0.02)
+
+    # Windows 下优先通过内核 Job Object 同步回收全部子孙进程并等待 ActiveProcesses == 0，
+    # 彻底消除 TerminateProcess/taskkill 异步退出导致的 NTFS WinError 32 文件句柄占用。
+    if sys.platform == "win32" and type(proc) is subprocess.Popen:
+        still_running = proc.poll() is None
+        job_handled = _close_win32_browser_job(proc, force_terminate=still_running)
+        if not job_handled and still_running:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     try:
         if proc.poll() is None:
@@ -1114,7 +1274,7 @@ def _restore_file_bytes(path: Path, orig_bytes: bytes | None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.rb.tmp"
     try:
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o600)
         try:
             os.write(fd, orig_bytes)
         finally:

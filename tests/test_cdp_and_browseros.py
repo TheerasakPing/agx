@@ -940,7 +940,7 @@ class BrowserOsAndUserConfigTests(unittest.TestCase):
 
             with (
                 mock.patch.object(sys, "platform", "linux"),
-                mock.patch("os.killpg") as m_killpg,
+                mock.patch("os.killpg", create=True) as m_killpg,
             ):
                 cdp._terminate_browser_process(stuck_proc, ws=None)
 
@@ -959,6 +959,50 @@ class BrowserOsAndUserConfigTests(unittest.TestCase):
                 cdp._terminate_browser_process(real_subproc, ws=ws_closing)
             self.assertEqual(real_subproc.returncode, 0)
             spy_term.assert_not_called()
+
+    def test_win32_real_popen_tree_kill_before_terminate_and_stderr_unlock_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            err_f = Path(td) / ".cdp_stderr.log"
+            err_f.write_bytes(b"locked\r\n")
+            real_sub = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            setattr(real_sub, "_agx_stderr_file", err_f)
+            call_seq: list[str] = []
+
+            def _fake_taskkill(cmd: list[str], **kw: Any) -> Any:
+                call_seq.append(f"taskkill:{cmd[-1]}")
+                real_sub.kill()
+                real_sub.wait(timeout=2)
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            orig_unlink = Path.unlink
+            unlink_attempts = 0
+
+            def _flaky_unlink(p: Path, *a: Any, **kw: Any) -> None:
+                nonlocal unlink_attempts
+                if p == err_f and unlink_attempts < 2:
+                    unlink_attempts += 1
+                    raise PermissionError(13, "WinError 32 simulated")
+                return orig_unlink(p, *a, **kw)
+
+            try:
+                with (
+                    mock.patch.object(sys, "platform", "win32"),
+                    mock.patch.object(subprocess, "run", side_effect=_fake_taskkill),
+                    mock.patch.object(Path, "unlink", _flaky_unlink),
+                ):
+                    cdp._terminate_browser_process(real_sub, ws=None)
+            finally:
+                if real_sub.poll() is None:
+                    real_sub.kill()
+                    real_sub.wait(timeout=2)
+
+            self.assertEqual(call_seq, [f"taskkill:{real_sub.pid}"])
+            self.assertEqual(unlink_attempts, 2)
+            self.assertFalse(err_f.exists())
 
 
 if __name__ == "__main__":

@@ -36,6 +36,29 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+_O_BINARY = getattr(os, "O_BINARY", 0)
+
+
+def _configure_win32_utf8_stdio() -> None:
+    """在 Windows 下将非 UTF-8 的标准输出/错误流重配置为 UTF-8，免疫 cp936/cp1252 管道重定向 UnicodeEncodeError。"""
+    if sys.platform != "win32":
+        return
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        reconf = getattr(stream, "reconfigure", None)
+        if not callable(reconf):
+            continue
+        cur_enc = str(getattr(stream, "encoding", "") or "").lower().replace("-", "").replace("_", "")
+        if cur_enc != "utf8":
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                pass
+
+
+_configure_win32_utf8_stdio()
+
+
 def get_self_entrypoint_path() -> Path:
     """获取当前程序的可执行入口路径（兼容源码文件直接运行与 zipapp 单文件二进制归档运行）。"""
     loader_archive = getattr(globals().get("__loader__"), "archive", None)
@@ -190,7 +213,7 @@ def _state_flock() -> Iterator[None]:
         fd: int | None = None
         if _STATE_FLOCK_DEPTH == 0:
             STATE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(STATE_LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+            fd = os.open(str(STATE_LOCK_FILE), os.O_CREAT | os.O_RDWR | _O_BINARY, 0o600)
             try:
                 os.chmod(STATE_LOCK_FILE, 0o600)
             except OSError:
@@ -957,8 +980,8 @@ def write_secret_file(path: Path, content: str) -> None:
         tmp_name = f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
         tmp_path = path.parent / tmp_name
         try:
-            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(content)
             os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, path)
@@ -1667,7 +1690,7 @@ def _build_curl_config(
 def _write_temp_secret_bytes(dir_path: Path, filename: str, data: bytes) -> Path:
     """在 0700 临时目录内写入 0600 临时文件。"""
     fpath = dir_path / filename
-    fd = os.open(str(fpath), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(str(fpath), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
     os.chmod(fpath, 0o600)
@@ -2059,11 +2082,28 @@ def resolve_image_source(
     )
 
 
+def _get_explicit_loopback_test_origin() -> str:
+    """仅当本地进程环境变量 `AGX_ORIGIN` 显式指定 `http://127.0.0.1:<port>` 时返回该回环基址。"""
+    raw_env = os.environ.get("AGX_ORIGIN", "").strip().rstrip("/")
+    if not raw_env:
+        return ""
+    parsed = urllib.parse.urlparse(raw_env)
+    if parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port:
+        return f"http://127.0.0.1:{parsed.port}"
+    return ""
+
+
 def _resolve_upload_target(state: dict[str, Any]) -> tuple[str, str, str]:
     raw_url = str(state.get("upload_url") or DEFAULT_UPLOAD_URL).strip()
     parsed = urllib.parse.urlparse(raw_url)
     host = (parsed.hostname or "").lower()
-    upload_url = raw_url if (parsed.scheme == "https" and host in _ALLOWED_UPLOAD_HOSTS) else DEFAULT_UPLOAD_URL
+    loop_origin = _get_explicit_loopback_test_origin()
+    if loop_origin and raw_url.startswith(f"{loop_origin}/"):
+        upload_url = raw_url
+    elif loop_origin and (not state.get("upload_url") or raw_url == DEFAULT_UPLOAD_URL):
+        upload_url = f"{loop_origin}/upload/"
+    else:
+        upload_url = raw_url if (parsed.scheme == "https" and host in _ALLOWED_UPLOAD_HOSTS) else DEFAULT_UPLOAD_URL
     feed = str(state.get("upload_feed") or DEFAULT_UPLOAD_FEED).strip() or DEFAULT_UPLOAD_FEED
     pctx = str(state.get("upload_pctx") or DEFAULT_UPLOAD_PCTX).strip() or DEFAULT_UPLOAD_PCTX
     return upload_url, feed, pctx
@@ -2137,6 +2177,8 @@ def upload_scotty_blob(
                 _SCOTTY_BLOB_CACHE.pop(cache_key, None)
 
     upload_url, feed, pctx = _resolve_upload_target(state)
+    loop_origin = _get_explicit_loopback_test_origin()
+    use_https_only = not (loop_origin and upload_url.startswith(f"{loop_origin}/"))
     eff_origin = _get_origin()
     base_hdrs = [
         f"Origin: {eff_origin}",
@@ -2162,14 +2204,17 @@ def upload_scotty_blob(
         include_headers=True,
         timeout=min(30, max(5, int(timeout))),
         with_meta=True,
-        https_only=True,
+        https_only=use_https_only,
     )
     hdrs1, body1 = _split_http_headers_and_body(raw1)
     if st1 != "200":
         code1 = int(st1) if st1.isdigit() else 502
         raise ScottyUploadError(code1, f"Scotty upload init failed (HTTP {st1 or 'unknown'}): {body1[:240]}")
     session_url = hdrs1.get("x-goog-upload-url") or hdrs1.get("location") or ""
-    if not session_url.startswith("https://"):
+    valid_session_url = session_url.startswith("https://") or (
+        not use_https_only and bool(loop_origin) and session_url.startswith(f"{loop_origin}/")
+    )
+    if not valid_session_url:
         raise ScottyUploadError(502, "Scotty upload init did not return a valid HTTPS upload URL.")
 
     chunk_size = 2 * 1024 * 1024
@@ -2193,7 +2238,7 @@ def upload_scotty_blob(
             include_headers=True,
             timeout=max(10, int(timeout)),
             with_meta=True,
-            https_only=True,
+            https_only=use_https_only,
         )
         hdrs2, body2 = _split_http_headers_and_body(raw2)
         if st2 != "200":
@@ -10203,6 +10248,7 @@ def _active_subcommand_token(routed: list[str]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_win32_utf8_stdio()
     cleaned_argv = i18n.bootstrap_cli_lang(argv)
     routed = _route_cli_argv(cleaned_argv)
     parser = build_parser()

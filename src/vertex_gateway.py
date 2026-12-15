@@ -1322,7 +1322,7 @@ class _LiveRuntimeStore:
 class VertexThreadingHTTPServer(http.server.ThreadingHTTPServer):
     """带运行时上下文与热重载能力的并发 Vertex AI HTTP 服务器。"""
 
-    allow_reuse_address = True
+    allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
 
     def __init__(
@@ -4377,13 +4377,16 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
 
         log_path = _gw_log_file()
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
         try:
             os.chmod(log_path, 0o600)
         except OSError:
             pass
         popen_extra: dict[str, Any] = (
-            {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+            {
+                "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            }
             if sys.platform == "win32"
             else {"start_new_session": True}
         )
@@ -4399,7 +4402,7 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
         ga.write_secret_file(_gw_pid_file(), f"{proc.pid}\n")
 
         ready = False
-        for _ in range(30):
+        for _ in range(60):
             if proc.poll() is not None:
                 break
             if probe_gateway_health(urls["base_url"], timeout=0.25):

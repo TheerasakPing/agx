@@ -151,7 +151,7 @@ def _config_flock() -> Iterator[None]:
         if _CFG_FLOCK_DEPTH == 0:
             lp = _get_lock_path()
             lp.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
+            fd = os.open(str(lp), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
             try:
                 os.chmod(lp, 0o600)
             except OSError:
@@ -253,7 +253,7 @@ def save_raw_disk_config(raw_overrides: dict[str, Any]) -> Path:
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
         text = json.dumps(raw_overrides, ensure_ascii=False, indent=2) + "\n"
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
         try:
             os.write(fd, text.encode("utf-8"))
             os.fsync(fd)

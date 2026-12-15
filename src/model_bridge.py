@@ -1621,7 +1621,7 @@ def _backup_file_0600(path: Path, *, skip_if_exists: bool = False) -> Path | Non
     if skip_if_exists and bak.exists():
         return bak
     raw = path.read_bytes()
-    fd = os.open(str(bak), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(str(bak), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     try:
         os.write(fd, raw)
         os.fsync(fd)
@@ -1640,7 +1640,7 @@ def _atomic_write_user_config(path: Path, content: str, mode: int = 0o600, *, en
         except OSError:
             pass
     tmp = real_path.with_name(f".{real_path.name}.agx.tmp.{os.getpid()}")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), mode)
     try:
         os.write(fd, content.encode("utf-8"))
         os.fsync(fd)

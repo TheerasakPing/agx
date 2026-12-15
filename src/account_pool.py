@@ -296,8 +296,8 @@ def _atomic_write_secret(path: Path, content: str) -> None:
     tmp_name = f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
     tmp_path = path.parent / tmp_name
     try:
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(content)
             fh.flush()
             try:
@@ -331,7 +331,7 @@ def _pool_flock(base_dir: Path | None = None) -> Iterator[Path]:
         depth, fd = _POOL_LOCK_FDS.get(lock_path, (0, -1))
         if depth == 0:
             _ensure_private_dir(root)
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
             try:
                 os.chmod(lock_path, 0o600)
             except OSError:
