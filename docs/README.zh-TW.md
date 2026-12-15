@@ -24,7 +24,7 @@
 請幫我在本機一鍵設定 agx 以實現 Antigravity / Gemini 額度翻倍（除需我在瀏覽器複製一次 cURL 或點擊一次 Tailscale 授權連結外全程自動完成）：
 
 1. 在 agx 儲存庫根目錄執行 `./install.sh`，並驗證 `agx --help` 可用。
-2. 直接執行 `agx login` 自動掃描本機瀏覽器的 `.google.com` 登入態並開啟過期無感續期，自動依當前帳號訂閱檔位匹配最優模型（如需代理或多帳號可用 `agx config`）。
+2. 直接執行 `agx login` 自動掃描本機瀏覽器的 `.google.com` 登入態並開啟過期無感續期（Windows 首次執行 `agx login --cdp-login` 即可啟用無頭 CDP 自動續期；可用 `agx account add` 建立多帳號池與 429 自動故障轉移）。
 3. 執行 `agx mcp-agent install` 安裝 `/gemini-web*` 下拉直選選單與 `flash_lite` Subagent 省配額轉發插件，並將 `"agx": {"command": "agx", "args": ["mcp-serve"]}` 安全合併寫入 `~/.gemini/config/mcp_config.json`。
 4. 如需同時開啟 Tailscale 公網 HTTPS MCP：執行 `agx mcp-http start --daemon --idle-timeout 60` 與 `agx mcp-http funnel on`，再用 `agx mcp-http token --ttl 30m` 輸出公網位址、30 分鐘限時權杖與關閉指令 `tailscale funnel off`。
 ```
@@ -74,6 +74,8 @@ agx launch claude                                # 零污染隔離啟動 Claude 
 agx                                              # 全螢幕 TUI (觸控板 DECSET 1007 捲動歷史 + 滑鼠左鍵直接拖選複製程式碼 + 即時 tok/s)
 agx resume [關鍵字]                               # 免傳 ID 搜尋接續 40~200 輪網頁對話 (/more 拉取更早歷史，Cookie 過期自動從 Chrome 續期)
 agx chat "審閱 @src/mcp_http.py @ui.png"          # 單輪 CLI (@file 內嵌文字並上傳圖片/PDF; --output-format json)
+agx login --cdp-login                            # Windows / 跨平台專用 Profile 登入並開啟無頭 CDP 自動續期
+agx account add && agx account list              # 多帳號池管理 (Plus/Pro/Ultra 混合選路、`agx account use <名>` 與 429 自動故障轉移)
 agx lang zh-TW                                   # 切換介面語言 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; 支援 --lang 與 /lang 即時切換)
 ```
 

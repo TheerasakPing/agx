@@ -30,6 +30,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+import account_pool as ap
 import agx_cli as ga
 import i18n
 import model_bridge as mb
@@ -1301,9 +1302,11 @@ class _LiveRuntimeStore:
                 if now_m - self._last_chrome_probe_ts >= 30.0:
                     self._last_chrome_probe_ts = now_m
                     try:
-                        import chrome_cookie as _cc
+                        ok_ref, new_ck, new_st = ga._try_auto_refresh_session(self._state)
+                        if not ok_ref:
+                            import chrome_cookie as _cc
 
-                        ok_ref, new_ck, new_st = _cc.refresh_or_bootstrap_session(self._state)
+                            ok_ref, new_ck, new_st = _cc.refresh_or_bootstrap_session(self._state)
                         if ok_ref and new_ck:
                             self._cookie = new_ck
                             self._state = new_st
@@ -1396,8 +1399,46 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "Content-Type, Authorization, x-api-key, api-key, anthropic-version, anthropic-beta, "
             "OpenAI-Beta, OpenAI-Organization, x-goog-api-key, x-goog-api-client, "
             "x-goog-user-project, x-agx-effort, x-agx-transport, x-agx-feature-mode, "
-            "x-agx-conversation-id",
+            "x-agx-conversation-id, x-agx-account",
         )
+
+    def _is_pool_routing_enabled(self) -> bool:
+        return bool(
+            ap.has_pool_accounts()
+            and (
+                isinstance(self.server.runtime_store, _LiveRuntimeStore)
+                or bool(getattr(self.server.runtime_store, "use_account_pool", False))
+            )
+        )
+
+    def _build_account_pool_health_summary(self) -> dict[str, Any]:
+        if not self._is_pool_routing_enabled():
+            return {
+                "enabled": False,
+                "total": 0,
+                "ready": 0,
+                "cooling": 0,
+                "active": "",
+            }
+        rows = ap.list_accounts()
+        cfg_p = ap.load_pool_config()
+        enabled_rows = [r for r in rows if r.get("enabled", True)]
+        cooling = sum(1 for r in enabled_rows if float(r.get("cooldown_remaining_sec") or 0.0) > 0.0)
+        ready = sum(
+            1
+            for r in enabled_rows
+            if bool(r.get("logged_in")) and float(r.get("cooldown_remaining_sec") or 0.0) <= 0.0
+        )
+        act = str(cfg_p.get("active") or "")
+        if "@" in act and "." in act.split("@", 1)[-1]:
+            act = ga.mask_secret(act, False)
+        return {
+            "enabled": True,
+            "total": len(rows),
+            "ready": ready,
+            "cooling": cooling,
+            "active": act,
+        }
 
     def _has_unread_request_body(self) -> bool:
         if getattr(self, "_body_consumed", False):
@@ -1542,6 +1583,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             if kind == "health":
                 _, state = self.server.runtime_store.get_auth_and_state()
                 urls = build_gateway_urls(cfg, actual_port=self.server.server_port)
+                pool_summary = self._build_account_pool_health_summary()
                 self._send_json(
                     200,
                     {
@@ -1555,7 +1597,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                         "vertexExpressBaseUrl": urls["vertex_express_base"],
                         "project": urls["project"],
                         "location": urls["location"],
-                        "loggedIn": bool(state.get("logged_in")),
+                        "loggedIn": bool(state.get("logged_in") or pool_summary.get("ready", 0) > 0),
+                        "accountPool": pool_summary,
                         "uptimeSeconds": round(time.time() - self.server.started_at, 1),
                     },
                 )
@@ -1564,6 +1607,13 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             # 所有业务端点强制 API Key 鉴权
             self._check_auth(query_params, cfg)
             cookie_str, state = self.server.runtime_store.get_auth_and_state()
+            catalog_state = state
+            if self._is_pool_routing_enabled():
+                merged_pool_models = ap.merge_pool_available_models()
+                if merged_pool_models:
+                    catalog_state = dict(state)
+                    catalog_state["available_models"] = merged_pool_models
+                    catalog_state["logged_in"] = True
 
             if kind == "openai_chat_completions":
                 if method != "POST":
@@ -1599,7 +1649,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 model_label = str(body.get("model") or "")
                 default_model = self.server.default_model or str(cfg.get("default_model") or "")
-                self._resolve_model_with_suffix(model_label, state, default_model)
+                self._resolve_model_with_suffix(model_label, catalog_state, default_model)
                 plan = mb.compile_anthropic_messages_to_prompt(body, defer_remote_fetch=True)
                 self._send_json(
                     200,
@@ -1612,7 +1662,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     raise VertexApiError(405, "INVALID_ARGUMENT", "Use GET to list models.")
                 use_mldev = not route.get("publisher") and not route.get("project")
                 models = build_vertex_model_catalog(
-                    state,
+                    catalog_state,
                     project=route.get("project") or "",
                     location=route.get("location") or "",
                     use_mldev_names=use_mldev,
@@ -1620,7 +1670,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 action_label = "listModels"
                 if use_mldev:
                     # 统一兼容 OpenAI (`/v1/models` -> {object:"list", data:[...]}), Anthropic (`data`, `has_more`) 与 Gemini (`models`)
-                    payload = mb.build_unified_models_payload(models, state)
+                    payload = mb.build_unified_models_payload(models, catalog_state)
                     payload["publisherModels"] = models
                     self._send_json(200, payload)
                 else:
@@ -1634,11 +1684,11 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 action_label = "getModel"
                 default_model = self.server.default_model or str(cfg.get("default_model") or "")
                 _, _, canonical, _, base_canonical = self._resolve_model_with_suffix(
-                    route["model"], state, default_model
+                    route["model"], catalog_state, default_model
                 )
                 use_mldev = not route.get("publisher") and not route.get("project")
                 catalog = build_vertex_model_catalog(
-                    state,
+                    catalog_state,
                     project=route.get("project") or "",
                     location=route.get("location") or "",
                     use_mldev_names=use_mldev,
@@ -1679,7 +1729,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
 
                 if action_label == "countTokens":
                     default_model = self.server.default_model or str(cfg.get("default_model") or "")
-                    self._resolve_model_with_suffix(route["model"], state, default_model)
+                    self._resolve_model_with_suffix(route["model"], catalog_state, default_model)
                     prompt, media_items = vertex_contents_to_prompt_and_media(body, defer_remote_fetch=True)
                     self._send_json(
                         200,
@@ -1809,98 +1859,307 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         conv_id = (self.headers.get("x-agx-conversation-id") or "").strip()
         return transport, feature_mode, conv_id
 
-    def _prepare_upstream_turn(
+    def _raise_gateway_error(self, protocol: str, http_code: int, rpc_status: str, message: str) -> None:
+        if protocol in ("openai", "anthropic"):
+            err_type = mb.map_http_code_to_error_type(protocol, http_code)
+            raise mb.ProtocolApiError(protocol, http_code, err_type, message, code=rpc_status.lower())
+        raise VertexApiError(http_code, rpc_status, message)
+
+    def _select_gateway_candidate_slots(
         self,
-        route: dict[str, Any],
-        body: dict[str, Any],
+        *,
+        protocol: str,
+        raw_model: str,
         cfg: dict[str, Any],
-        state: dict[str, Any],
-        cookie_str: str,
-    ) -> dict[str, Any]:
-        if not state.get("logged_in") and not cookie_str and not self.server.allow_unauth_upstream:
-            raise VertexApiError(
-                401,
-                "UNAUTHENTICATED",
-                "Gemini Agent backend is not logged in. Run `agx login` first.",
-            )
+        fallback_state: dict[str, Any],
+        fallback_cookie: str,
+    ) -> tuple[bool, list[ap.AccountSlot]]:
+        preferred_account = (self.headers.get("x-agx-account") or "").strip()
         default_model = self.server.default_model or str(cfg.get("default_model") or "")
-        bg3_model, mode_id, canonical_model, inferred_effort, _ = self._resolve_model_with_suffix(
-            route["model"], state, default_model
+        target_model = raw_model.strip() or default_model.strip()
+        use_pool = self._is_pool_routing_enabled()
+
+        if not use_pool:
+            if preferred_account and preferred_account != "default":
+                self._raise_gateway_error(
+                    protocol,
+                    404,
+                    "NOT_FOUND",
+                    f"Account '{preferred_account}' is not configured in account pool.",
+                )
+            single_slot = ap.AccountSlot(
+                name="default",
+                is_legacy_root=True,
+                account_dir=ga.BASE_DIR,
+                cookie_file=ga.COOKIE_FILE,
+                state_file=ga.STATE_FILE,
+                cdp_profile_dir=ga.BASE_DIR / "cdp-profile",
+                cookie_str=fallback_cookie,
+                state=fallback_state,
+                enabled=True,
+                is_active=True,
+            )
+            return False, [single_slot]
+
+        candidates = ap.select_candidate_slots(
+            requested_model=target_model,
+            preferred_account=preferred_account,
         )
+        if candidates:
+            return True, candidates
+
+        if preferred_account:
+            try:
+                clean_pref = ap.validate_account_name(preferred_account)
+            except ValueError as exc:
+                self._raise_gateway_error(protocol, 400, "INVALID_ARGUMENT", str(exc))
+            cfg_p = ap.load_pool_config()
+            entry = next((a for a in (cfg_p.get("accounts") or []) if a["name"] == clean_pref), None)
+            if entry is None:
+                self._raise_gateway_error(
+                    protocol,
+                    404,
+                    "NOT_FOUND",
+                    f"Account '{clean_pref}' is not registered in account pool.",
+                )
+            if not entry.get("enabled", True):
+                self._raise_gateway_error(
+                    protocol,
+                    403,
+                    "PERMISSION_DENIED",
+                    f"Account '{clean_pref}' is disabled in account pool.",
+                )
+            self._raise_gateway_error(
+                protocol,
+                400,
+                "INVALID_ARGUMENT",
+                f"Account '{clean_pref}' does not support requested model '{target_model}'.",
+            )
+
+        unsat = ap.describe_unsatisfied_model_accounts(target_model)
+        if unsat:
+            detail = ", ".join(f"{u['name']}({u['tier_badge']})" for u in unsat)
+            self._raise_gateway_error(
+                protocol,
+                400,
+                "INVALID_ARGUMENT",
+                f"No enabled account in pool supports requested model '{target_model}' (filtered: {detail}).",
+            )
+        self._raise_gateway_error(
+            protocol,
+            503,
+            "UNAVAILABLE",
+            "No enabled and logged-in accounts available in account pool.",
+        )
+        return True, []
+
+    def _execute_pooled_gateway_turn(
+        self,
+        *,
+        protocol: str,
+        raw_model: str,
+        cfg: dict[str, Any],
+        fallback_state: dict[str, Any],
+        fallback_cookie: str,
+        prompt: str,
+        media_items: list[dict[str, Any]],
+        tool_nonce: str,
+        allowed_tool_names: set[str],
+        has_tools: bool,
+        resolve_effort_fn: Callable[[str], tuple[str, bool]],
+        make_stream_hooks_fn: Callable[
+            [str, bool],
+            tuple[
+                Callable[[dict[str, Any], dict[str, Any]], None],
+                threading.Event,
+                Callable[[], tuple[bool, bool, bool]],
+            ],
+        ]
+        | None = None,
+    ) -> dict[str, Any]:
+        """在 HTTP 响应头提交前对多账号池候选槽位依次执行模型解析、Scotty 上传与上游请求，遇可转移错误无感 Failover。"""
+        default_model = self.server.default_model or str(cfg.get("default_model") or "")
+        use_pool, candidates = self._select_gateway_candidate_slots(
+            protocol=protocol,
+            raw_model=raw_model,
+            cfg=cfg,
+            fallback_state=fallback_state,
+            fallback_cookie=fallback_cookie,
+        )
+
+        for idx, slot in enumerate(candidates):
+            has_next = (idx + 1) < len(candidates)
+            slot_state = (
+                dict(slot.state)
+                if (slot.is_legacy_root and not use_pool)
+                else ga._decorate_slot_state(slot)
+            )
+            slot_cookie = slot.cookie_str
+
+            if not slot_state.get("logged_in") and not slot_cookie and not self.server.allow_unauth_upstream:
+                if use_pool:
+                    ap.record_account_failure(slot.name, "401")
+                    if has_next:
+                        continue
+                self._raise_gateway_error(
+                    protocol,
+                    401,
+                    "UNAUTHENTICATED",
+                    "Gemini Agent backend is not logged in. Run `agx login` first.",
+                )
+
+            try:
+                bg3_model, mode_id, canonical_model, inferred_effort, _ = self._resolve_model_with_suffix(
+                    raw_model, slot_state, default_model
+                )
+            except (VertexApiError, mb.ProtocolApiError, ValueError) as exc:
+                if use_pool and has_next:
+                    continue
+                if isinstance(exc, (VertexApiError, mb.ProtocolApiError)):
+                    raise
+                self._raise_gateway_error(protocol, 400, "INVALID_ARGUMENT", str(exc))
+
+            effort, include_thoughts = resolve_effort_fn(inferred_effort)
+            transport, feature_mode, conv_id = self._resolve_transport_and_feature(
+                cfg,
+                slot_state,
+                effort,
+                protocol=protocol,
+                has_tools=has_tools,
+            )
+
+            attachments: list[dict[str, Any]] = []
+            if media_items:
+                if not slot_cookie:
+                    if use_pool:
+                        ap.record_account_failure(slot.name, "401")
+                        if has_next:
+                            continue
+                    self._raise_gateway_error(
+                        protocol,
+                        401,
+                        "UNAUTHENTICATED",
+                        "Gemini Agent backend is not logged in. Run `agx login` first.",
+                    )
+                try:
+                    attachments = ga.upload_media_attachments(
+                        media_items,
+                        slot_state,
+                        slot_cookie,
+                        timeout=min(60, max(15, int(self.server.upstream_timeout))),
+                    )
+                    if slot_state.get("_refreshed_cookie"):
+                        slot_cookie = str(slot_state["_refreshed_cookie"])
+                    elif slot.is_legacy_root and not use_pool:
+                        slot_cookie = ga.load_cookie() or slot_cookie
+                except ga.ScottyUploadError as exc:
+                    can_fo, reason = ap.classify_failover_error(scotty_status=exc.status_code)
+                    if use_pool and can_fo:
+                        ap.record_account_failure(slot.name, reason)
+                        if has_next:
+                            continue
+                    if exc.status_code in (401, 403):
+                        self._raise_gateway_error(protocol, 401, "UNAUTHENTICATED", str(exc))
+                    if exc.status_code == 429:
+                        self._raise_gateway_error(protocol, 429, "RESOURCE_EXHAUSTED", str(exc))
+                    self._raise_gateway_error(protocol, 502, "UNAVAILABLE", str(exc))
+                except ValueError as exc:
+                    self._raise_gateway_error(protocol, 400, "INVALID_ARGUMENT", str(exc))
+
+            on_frame_cb: Callable[[dict[str, Any], dict[str, Any]], None] | None = None
+            cancel_ev: threading.Event | None = None
+            stream_state_fn: Callable[[], tuple[bool, bool, bool]] | None = None
+            if make_stream_hooks_fn is not None:
+                on_frame_cb, cancel_ev, stream_state_fn = make_stream_hooks_fn(
+                    canonical_model, include_thoughts
+                )
+
+            result = self._run_guarded_upstream_turn(
+                prompt=prompt,
+                state=slot_state,
+                cookie_str=slot_cookie,
+                bg3_model=bg3_model,
+                mode_id=mode_id or None,
+                effort=effort,
+                transport=transport,
+                feature_mode=feature_mode,
+                conversation_id=conv_id,
+                attachments=attachments or None,
+                tool_nonce=tool_nonce,
+                allowed_tool_names=allowed_tool_names,
+                on_frame=on_frame_cb,
+                cancel_event=cancel_ev,
+            )
+
+            headers_committed, client_disconnected, stopped = (
+                stream_state_fn() if stream_state_fn is not None else (False, False, False)
+            )
+            if client_disconnected:
+                return {
+                    "result": result,
+                    "slot": slot,
+                    "canonical_model": canonical_model,
+                    "include_thoughts": include_thoughts,
+                    "upstream_failed": False,
+                    "client_disconnected": True,
+                }
+
+            upstream_failed = self._upstream_failed(result) and not stopped
+            if upstream_failed:
+                can_fo, reason = ap.classify_failover_error(result=result)
+                if use_pool and can_fo:
+                    ap.record_account_failure(slot.name, reason)
+                    if not headers_committed and has_next:
+                        continue
+                if not headers_committed:
+                    raise map_upstream_error_to_vertex(result)
+            else:
+                if use_pool:
+                    ap.record_account_success(slot.name)
+                    ap.save_slot_runtime_state(
+                        slot,
+                        slot_state,
+                        cookie_str=str(slot_state.get("_refreshed_cookie") or "") or None,
+                        persist_conversation=False,
+                    )
+                elif isinstance(self.server.runtime_store, _LiveRuntimeStore):
+                    ref_ck = str(slot_state.get("_refreshed_cookie") or "") or None
+                    if ref_ck or slot_state.get("graphql_xsrf") != slot.state.get("graphql_xsrf"):
+                        ap.save_slot_runtime_state(
+                            slot,
+                            slot_state,
+                            cookie_str=ref_ck,
+                            persist_conversation=False,
+                        )
+
+            return {
+                "result": result,
+                "slot": slot,
+                "canonical_model": canonical_model,
+                "include_thoughts": include_thoughts,
+                "upstream_failed": upstream_failed,
+                "client_disconnected": False,
+            }
+
+        self._raise_gateway_error(protocol, 503, "UNAVAILABLE", "All candidate account slots failed.")
+        return {}
+
+    def _compile_vertex_request_payload(self, body: dict[str, Any]) -> dict[str, Any]:
         v_tools, v_tool_mode, v_forced_tool = mb.normalize_vertex_tools(body)
         tool_nonce = mb.new_tool_call_nonce() if v_tools else ""
         tool_directive = mb.build_tool_protocol_directive(
             v_tools, nonce=tool_nonce, mode=v_tool_mode, forced_name=v_forced_tool
         )
         prompt, media_items = vertex_contents_to_prompt_and_media(body, tool_directive=tool_directive)
-        default_effort = inferred_effort or self.server.default_effort or str(cfg.get("default_effort") or "")
-        header_effort = (self.headers.get("x-agx-effort") or "").strip()
-        effort, include_thoughts = extract_vertex_thinking_options(
-            body,
-            default_effort=default_effort,
-            header_effort=header_effort,
-        )
-        transport, feature_mode, conv_id = self._resolve_transport_and_feature(
-            cfg,
-            state,
-            effort,
-            protocol="vertex",
-            has_tools=bool(v_tools),
-        )
         stop_sequences = extract_stop_sequences(body)
         return {
-            "bg3_model": bg3_model,
-            "mode_id": mode_id or None,
-            "canonical_model": canonical_model,
             "prompt": prompt,
             "media_items": media_items,
-            "effort": effort,
-            "include_thoughts": include_thoughts,
-            "transport": transport,
-            "feature_mode": feature_mode,
-            "conversation_id": conv_id,
             "stop_sequences": stop_sequences,
             "tool_nonce": tool_nonce,
             "allowed_tool_names": {t["name"] for t in v_tools},
+            "has_tools": bool(v_tools),
         }
-
-    def _upload_prep_attachments(
-        self,
-        prep: dict[str, Any],
-        state: dict[str, Any],
-        cookie_str: str,
-        *,
-        protocol: str = "vertex",
-    ) -> tuple[list[dict[str, Any]], str]:
-        media_items = prep.get("media_items") or []
-        if not media_items:
-            return [], cookie_str
-        if not cookie_str:
-            msg = "Gemini Agent backend is not logged in. Run `agx login` first."
-            if protocol in ("openai", "anthropic"):
-                raise mb.ProtocolApiError(protocol, 401, "authentication_error", msg)
-            raise VertexApiError(401, "UNAUTHENTICATED", msg)
-        try:
-            attachments = ga.upload_media_attachments(
-                media_items,
-                state,
-                cookie_str,
-                timeout=min(60, max(15, int(self.server.upstream_timeout))),
-            )
-            eff_cookie = ga.load_cookie() or cookie_str
-            return attachments, eff_cookie
-        except ga.ScottyUploadError as exc:
-            if exc.status_code in (401, 403):
-                if protocol in ("openai", "anthropic"):
-                    raise mb.ProtocolApiError(protocol, 401, "authentication_error", str(exc)) from exc
-                raise VertexApiError(401, "UNAUTHENTICATED", str(exc)) from exc
-            if protocol in ("openai", "anthropic"):
-                raise mb.ProtocolApiError(protocol, 502, "api_error", str(exc)) from exc
-            raise VertexApiError(502, "UNAVAILABLE", str(exc)) from exc
-        except ValueError as exc:
-            if protocol in ("openai", "anthropic"):
-                raise mb.ProtocolApiError(protocol, 400, "invalid_request_error", str(exc)) from exc
-            raise VertexApiError(400, "INVALID_ARGUMENT", str(exc)) from exc
 
     @staticmethod
     def _upstream_failed(result: dict[str, Any]) -> bool:
@@ -2125,26 +2384,35 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         state: dict[str, Any],
         cookie_str: str,
     ) -> int:
-        prep = self._prepare_upstream_turn(route, body, cfg, state, cookie_str)
-        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="vertex")
+        prep = self._compile_vertex_request_payload(body)
+        header_effort = (self.headers.get("x-agx-effort") or "").strip()
+        base_def_eff = self.server.default_effort or str(cfg.get("default_effort") or "")
+
+        def _resolve_v_effort(inferred_eff: str) -> tuple[str, bool]:
+            return extract_vertex_thinking_options(
+                body,
+                default_effort=inferred_eff or base_def_eff,
+                header_effort=header_effort,
+            )
+
         media_count = len(prep.get("media_items") or [])
         create_time = _utc_iso_now()
-        result = self._run_guarded_upstream_turn(
+        outcome = self._execute_pooled_gateway_turn(
+            protocol="vertex",
+            raw_model=route["model"],
+            cfg=cfg,
+            fallback_state=state,
+            fallback_cookie=cookie_str,
             prompt=prep["prompt"],
-            state=state,
-            cookie_str=cookie_str,
-            bg3_model=prep["bg3_model"],
-            mode_id=prep["mode_id"],
-            effort=prep["effort"],
-            transport=prep["transport"],
-            feature_mode=prep["feature_mode"],
-            conversation_id=prep["conversation_id"],
-            attachments=attachments or None,
+            media_items=prep["media_items"],
             tool_nonce=prep["tool_nonce"],
             allowed_tool_names=prep["allowed_tool_names"],
+            has_tools=prep["has_tools"],
+            resolve_effort_fn=_resolve_v_effort,
         )
-        if self._upstream_failed(result):
-            raise map_upstream_error_to_vertex(result)
+        result = outcome["result"]
+        canonical_model = outcome["canonical_model"]
+        include_thoughts = outcome["include_thoughts"]
 
         summary = result["summary"]
         answer_text = str(summary.get("text") or "")
@@ -2160,7 +2428,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         tool_calls = calls1 + calls2
 
         parts: list[dict[str, Any]] = []
-        if prep["include_thoughts"] and thought_text:
+        if include_thoughts and thought_text:
             parts.append({"text": thought_text, "thought": True})
         if clean_text or not tool_calls:
             parts.append({"text": clean_text})
@@ -2170,7 +2438,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         response_id = str(summary.get("responseId") or f"ga_{uuid.uuid4().hex[:16]}")
         payload = build_vertex_generate_response(
             parts=parts,
-            model_version=prep["canonical_model"],
+            model_version=canonical_model,
             response_id=response_id,
             create_time=create_time,
             finish_reason="STOP",
@@ -2205,8 +2473,17 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         *,
         sse: bool,
     ) -> int:
-        prep = self._prepare_upstream_turn(route, body, cfg, state, cookie_str)
-        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="vertex")
+        prep = self._compile_vertex_request_payload(body)
+        header_effort = (self.headers.get("x-agx-effort") or "").strip()
+        base_def_eff = self.server.default_effort or str(cfg.get("default_effort") or "")
+
+        def _resolve_v_effort(inferred_eff: str) -> tuple[str, bool]:
+            return extract_vertex_thinking_options(
+                body,
+                default_effort=inferred_eff or base_def_eff,
+                header_effort=header_effort,
+            )
+
         media_count = len(prep.get("media_items") or [])
         create_time = _utc_iso_now()
         response_id = f"ga_{uuid.uuid4().hex[:16]}"
@@ -2221,6 +2498,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         client_disconnected = False
         emitted_answer_parts: list[str] = []
         emitted_thought_parts: list[str] = []
+        active_canonical = route["model"]
+        active_inc_thoughts = False
 
         def _commit_stream_headers() -> None:
             nonlocal headers_committed
@@ -2258,64 +2537,80 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 client_disconnected = True
                 cancel_event.set()
 
-        def _on_frame(snap: dict[str, Any], _raw: dict[str, Any]) -> None:
-            nonlocal response_id
-            if cancel_event.is_set():
-                return
-            if snap.get("responseId"):
-                response_id = str(snap["responseId"])
-            thought_delta, text_delta = tracker.next_deltas(snap)
-            if thought_delta:
-                emitted_thought_parts.append(thought_delta)
-            parts: list[dict[str, Any]] = []
-            if prep["include_thoughts"] and thought_delta:
-                parts.append({"text": thought_delta, "thought": True})
-            if text_delta:
-                filtered = stop_filter.push(text_delta)
-                if filtered:
-                    vis_delta, ready_calls = tc_parser.feed(filtered)
-                    if vis_delta:
-                        emitted_answer_parts.append(vis_delta)
-                        parts.append({"text": vis_delta})
-                    for tc in ready_calls:
-                        parts.append({"functionCall": {"id": tc["id"], "name": tc["name"], "args": tc["arguments"]}})
-                if stop_filter.stopped:
-                    cancel_event.set()
-            if parts:
-                _emit_chunk(
-                    build_vertex_generate_response(
-                        parts=parts,
-                        model_version=prep["canonical_model"],
-                        response_id=response_id,
-                        create_time=create_time,
-                    )
-                )
+        def _make_v_hooks(
+            cand_canonical: str, cand_inc_thoughts: bool
+        ) -> tuple[
+            Callable[[dict[str, Any], dict[str, Any]], None],
+            threading.Event,
+            Callable[[], tuple[bool, bool, bool]],
+        ]:
+            nonlocal tracker, stop_filter, tc_parser, cancel_event, active_canonical, active_inc_thoughts, response_id
+            tracker = IncrementalFrameDeltaTracker()
+            stop_filter = StopSequenceFilter(prep["stop_sequences"])
+            tc_parser = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
+            cancel_event = threading.Event()
+            emitted_answer_parts.clear()
+            emitted_thought_parts.clear()
+            active_canonical = cand_canonical
+            active_inc_thoughts = cand_inc_thoughts
+            response_id = f"ga_{uuid.uuid4().hex[:16]}"
 
-        result = self._run_guarded_upstream_turn(
+            def _on_frame(snap: dict[str, Any], _raw: dict[str, Any]) -> None:
+                nonlocal response_id
+                if cancel_event.is_set():
+                    return
+                if snap.get("responseId"):
+                    response_id = str(snap["responseId"])
+                thought_delta, text_delta = tracker.next_deltas(snap)
+                if thought_delta:
+                    emitted_thought_parts.append(thought_delta)
+                parts: list[dict[str, Any]] = []
+                if active_inc_thoughts and thought_delta:
+                    parts.append({"text": thought_delta, "thought": True})
+                if text_delta:
+                    filtered = stop_filter.push(text_delta)
+                    if filtered:
+                        vis_delta, ready_calls = tc_parser.feed(filtered)
+                        if vis_delta:
+                            emitted_answer_parts.append(vis_delta)
+                            parts.append({"text": vis_delta})
+                        for tc in ready_calls:
+                            parts.append({"functionCall": {"id": tc["id"], "name": tc["name"], "args": tc["arguments"]}})
+                    if stop_filter.stopped:
+                        cancel_event.set()
+                if parts:
+                    _emit_chunk(
+                        build_vertex_generate_response(
+                            parts=parts,
+                            model_version=active_canonical,
+                            response_id=response_id,
+                            create_time=create_time,
+                        )
+                    )
+
+            return _on_frame, cancel_event, lambda: (headers_committed, client_disconnected, stop_filter.stopped)
+
+        outcome = self._execute_pooled_gateway_turn(
+            protocol="vertex",
+            raw_model=route["model"],
+            cfg=cfg,
+            fallback_state=state,
+            fallback_cookie=cookie_str,
             prompt=prep["prompt"],
-            state=state,
-            cookie_str=cookie_str,
-            bg3_model=prep["bg3_model"],
-            mode_id=prep["mode_id"],
-            effort=prep["effort"],
-            transport=prep["transport"],
-            feature_mode=prep["feature_mode"],
-            conversation_id=prep["conversation_id"],
-            attachments=attachments or None,
+            media_items=prep["media_items"],
             tool_nonce=prep["tool_nonce"],
             allowed_tool_names=prep["allowed_tool_names"],
-            on_frame=_on_frame,
-            cancel_event=cancel_event,
+            has_tools=prep["has_tools"],
+            resolve_effort_fn=_resolve_v_effort,
+            make_stream_hooks_fn=_make_v_hooks,
         )
 
-        if client_disconnected:
+        if outcome["client_disconnected"]:
             self.close_connection = True
             return 499
 
-        upstream_failed = self._upstream_failed(result) and not stop_filter.stopped
-        # 若尚未提交 HTTP 200 头就失败，返回真正的 Vertex HTTP 错误码与 JSON 错误体
-        if not headers_committed and upstream_failed:
-            raise map_upstream_error_to_vertex(result)
+        result = outcome["result"]
+        upstream_failed = outcome["upstream_failed"]
 
         summary = result.get("summary") or {}
         if summary.get("responseId"):
@@ -2359,7 +2654,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         full_answer = "".join(emitted_answer_parts)
         full_thought = "".join(emitted_thought_parts) or "\n".join(str(t) for t in (summary.get("thoughts") or []) if t)
         final_parts: list[dict[str, Any]] = []
-        if not headers_committed and prep["include_thoughts"] and full_thought:
+        if not headers_committed and active_inc_thoughts and full_thought:
             final_parts.append({"text": full_thought, "thought": True})
         if tail_text or (not headers_committed and not tail_tool_calls):
             final_parts.append({"text": tail_text})
@@ -2372,7 +2667,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         _emit_chunk(
             build_vertex_generate_response(
                 parts=final_parts,
-                model_version=prep["canonical_model"],
+                model_version=active_canonical,
                 response_id=response_id,
                 create_time=create_time,
                 finish_reason=finish_reason,
@@ -2398,51 +2693,36 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             return map_upstream_error_to_vertex(result).http_code
         return 200
 
-    def _prepare_compat_protocol_turn(
+    def _compile_compat_request_payload(
         self,
-        protocol: str,
         compile_fn: Callable[..., dict[str, Any]],
         body: dict[str, Any],
         cfg: dict[str, Any],
-        state: dict[str, Any],
-        cookie_str: str,
-    ) -> dict[str, Any]:
-        if not state.get("logged_in") and not cookie_str and not self.server.allow_unauth_upstream:
-            raise mb.ProtocolApiError(
-                protocol,
-                401,
-                "authentication_error",
-                "Gemini Agent backend is not logged in. Run `agx login` first.",
-            )
-        default_model = self.server.default_model or str(cfg.get("default_model") or "")
+    ) -> tuple[str, dict[str, Any], Callable[[str], tuple[str, bool]]]:
         raw_model = str(body.get("model") or "")
-        bg3_model, mode_id, canonical_model, inferred_effort, _ = self._resolve_model_with_suffix(
-            raw_model, state, default_model
-        )
         default_effort = self.server.default_effort or str(cfg.get("default_effort") or "")
         header_effort = (self.headers.get("x-agx-effort") or "").strip()
         plan = compile_fn(
             body,
             default_effort=default_effort,
             header_effort=header_effort,
-            model_inferred_effort=inferred_effort,
+            model_inferred_effort="",
         )
-        transport, feature_mode, conv_id = self._resolve_transport_and_feature(
-            cfg,
-            state,
-            plan["effort"],
-            protocol=protocol,
-            has_tools=bool(plan.get("tools")),
-        )
-        return {
-            **plan,
-            "bg3_model": bg3_model,
-            "mode_id": mode_id or None,
-            "canonical_model": canonical_model,
-            "transport": transport,
-            "feature_mode": feature_mode,
-            "conversation_id": conv_id,
-        }
+
+        def _resolve_compat_effort(inferred_eff: str) -> tuple[str, bool]:
+            if not inferred_eff:
+                return plan["effort"], bool(plan["include_thoughts"])
+            # 仅当请求体与 header 未显式指定更高优先级 effort 时，采用模型后缀推断的 effort
+            eff_plan = compile_fn(
+                body,
+                default_effort=default_effort,
+                header_effort=header_effort,
+                model_inferred_effort=inferred_eff,
+                defer_remote_fetch=True,
+            )
+            return eff_plan["effort"], bool(eff_plan["include_thoughts"])
+
+        return raw_model, plan, _resolve_compat_effort
 
     def _handle_openai_chat_completions(
         self,
@@ -2451,31 +2731,29 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         state: dict[str, Any],
         cookie_str: str,
     ) -> int:
-        prep = self._prepare_compat_protocol_turn(
-            "openai", mb.compile_openai_chat_to_prompt, body, cfg, state, cookie_str
+        raw_model, prep, resolve_eff_fn = self._compile_compat_request_payload(
+            mb.compile_openai_chat_to_prompt, body, cfg
         )
-        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="openai")
         chat_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created_ts = int(time.time())
-        canonical_model = prep["canonical_model"]
 
         if not prep["stream"]:
-            result = self._run_guarded_upstream_turn(
+            outcome = self._execute_pooled_gateway_turn(
+                protocol="openai",
+                raw_model=raw_model,
+                cfg=cfg,
+                fallback_state=state,
+                fallback_cookie=cookie_str,
                 prompt=prep["prompt"],
-                state=state,
-                cookie_str=cookie_str,
-                bg3_model=prep["bg3_model"],
-                mode_id=prep["mode_id"],
-                effort=prep["effort"],
-                transport=prep["transport"],
-                feature_mode=prep["feature_mode"],
-                conversation_id=prep["conversation_id"],
-                attachments=attachments or None,
+                media_items=prep["media_items"],
                 tool_nonce=prep["tool_nonce"],
                 allowed_tool_names=prep["allowed_tool_names"],
+                has_tools=bool(prep.get("tools")),
+                resolve_effort_fn=resolve_eff_fn,
             )
-            if self._upstream_failed(result):
-                raise map_upstream_error_to_vertex(result)
+            result = outcome["result"]
+            canonical_model = outcome["canonical_model"]
+            inc_thoughts = outcome["include_thoughts"]
 
             summary = result["summary"]
             if summary.get("responseId"):
@@ -2496,7 +2774,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 "role": "assistant",
                 "content": clean_text if (clean_text or not tool_calls) else None,
             }
-            if prep["include_thoughts"] and thought_text:
+            if inc_thoughts and thought_text:
                 msg_obj["reasoning_content"] = thought_text
             if tool_calls:
                 msg_obj["tool_calls"] = [
@@ -2544,6 +2822,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         emitted_answer_parts: list[str] = []
         emitted_thought_parts: list[str] = []
         next_tool_idx = 0
+        canonical_model = raw_model or "gemini-auto"
+        active_inc_thoughts = bool(prep["include_thoughts"])
 
         def _commit_headers_and_role() -> None:
             nonlocal headers_committed
@@ -2604,53 +2884,70 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 })
                 next_tool_idx += 1
 
-        def _on_frame(snap: dict[str, Any], _raw: dict[str, Any]) -> None:
-            if cancel_event.is_set():
-                return
-            thought_delta, text_delta = tracker.next_deltas(snap)
-            if thought_delta:
-                emitted_thought_parts.append(thought_delta)
-                if prep["include_thoughts"]:
-                    _emit_delta({"reasoning_content": thought_delta})
-            if text_delta:
-                filtered = stop_filter.push(text_delta)
-                if filtered:
-                    vis_delta, ready_calls = tc_parser.feed(filtered)
-                    if vis_delta:
-                        emitted_answer_parts.append(vis_delta)
-                        _emit_delta({"content": vis_delta})
-                    if ready_calls:
-                        _emit_tool_calls(ready_calls)
-                if stop_filter.stopped:
-                    cancel_event.set()
+        def _make_oai_chat_hooks(
+            cand_canonical: str, cand_inc_thoughts: bool
+        ) -> tuple[
+            Callable[[dict[str, Any], dict[str, Any]], None],
+            threading.Event,
+            Callable[[], tuple[bool, bool, bool]],
+        ]:
+            nonlocal tracker, stop_filter, tc_parser, cancel_event, next_tool_idx, canonical_model, active_inc_thoughts
+            tracker = IncrementalFrameDeltaTracker()
+            stop_filter = StopSequenceFilter(prep["stop_sequences"])
+            tc_parser = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
+            cancel_event = threading.Event()
+            emitted_answer_parts.clear()
+            emitted_thought_parts.clear()
+            next_tool_idx = 0
+            canonical_model = cand_canonical
+            active_inc_thoughts = cand_inc_thoughts
 
-        result = self._run_guarded_upstream_turn(
+            def _on_frame(snap: dict[str, Any], _raw: dict[str, Any]) -> None:
+                if cancel_event.is_set():
+                    return
+                thought_delta, text_delta = tracker.next_deltas(snap)
+                if thought_delta:
+                    emitted_thought_parts.append(thought_delta)
+                    if active_inc_thoughts:
+                        _emit_delta({"reasoning_content": thought_delta})
+                if text_delta:
+                    filtered = stop_filter.push(text_delta)
+                    if filtered:
+                        vis_delta, ready_calls = tc_parser.feed(filtered)
+                        if vis_delta:
+                            emitted_answer_parts.append(vis_delta)
+                            _emit_delta({"content": vis_delta})
+                        if ready_calls:
+                            _emit_tool_calls(ready_calls)
+                    if stop_filter.stopped:
+                        cancel_event.set()
+
+            return _on_frame, cancel_event, lambda: (headers_committed, client_disconnected, stop_filter.stopped)
+
+        outcome = self._execute_pooled_gateway_turn(
+            protocol="openai",
+            raw_model=raw_model,
+            cfg=cfg,
+            fallback_state=state,
+            fallback_cookie=cookie_str,
             prompt=prep["prompt"],
-            state=state,
-            cookie_str=cookie_str,
-            bg3_model=prep["bg3_model"],
-            mode_id=prep["mode_id"],
-            effort=prep["effort"],
-            transport=prep["transport"],
-            feature_mode=prep["feature_mode"],
-            conversation_id=prep["conversation_id"],
-            attachments=attachments or None,
+            media_items=prep["media_items"],
             tool_nonce=prep["tool_nonce"],
             allowed_tool_names=prep["allowed_tool_names"],
-            on_frame=_on_frame,
-            cancel_event=cancel_event,
+            has_tools=bool(prep.get("tools")),
+            resolve_effort_fn=resolve_eff_fn,
+            make_stream_hooks_fn=_make_oai_chat_hooks,
         )
 
-        if client_disconnected:
+        if outcome["client_disconnected"]:
             self.close_connection = True
             return 499
 
-        upstream_failed = self._upstream_failed(result) and not stop_filter.stopped
-        if not headers_committed and upstream_failed:
-            raise map_upstream_error_to_vertex(result)
+        result = outcome["result"]
+        upstream_failed = outcome["upstream_failed"]
 
         summary = result.get("summary") or {}
-        if not headers_committed and prep["include_thoughts"]:
+        if not headers_committed and active_inc_thoughts:
             full_t = "\n".join(str(t) for t in (summary.get("thoughts") or []) if t)
             if full_t:
                 emitted_thought_parts.append(full_t)
@@ -2759,13 +3056,13 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         state: dict[str, Any],
         cookie_str: str,
     ) -> int:
-        prep = self._prepare_compat_protocol_turn(
-            "openai", mb.compile_openai_responses_to_prompt, body, cfg, state, cookie_str
+        raw_model, prep, resolve_eff_fn = self._compile_compat_request_payload(
+            mb.compile_openai_responses_to_prompt, body, cfg
         )
-        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="openai")
         resp_id = f"resp_{uuid.uuid4().hex[:24]}"
         created_ts = int(time.time())
-        canonical_model = prep["canonical_model"]
+        canonical_model = raw_model or "gemini-auto"
+        active_inc_thoughts = bool(prep["include_thoughts"])
 
         def _build_full_response_payload(
             clean_text: str,
@@ -2777,7 +3074,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             fc_ids: list[str] | None = None,
         ) -> dict[str, Any]:
             output_items: list[dict[str, Any]] = []
-            if prep["include_thoughts"] and thought_text:
+            if active_inc_thoughts and thought_text:
                 output_items.append({
                     "id": rs_id or f"rs_{uuid.uuid4().hex[:20]}",
                     "type": "reasoning",
@@ -2821,30 +3118,27 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             }
 
         if not prep["stream"]:
-            result = self._run_guarded_upstream_turn(
+            outcome = self._execute_pooled_gateway_turn(
+                protocol="openai",
+                raw_model=raw_model,
+                cfg=cfg,
+                fallback_state=state,
+                fallback_cookie=cookie_str,
                 prompt=prep["prompt"],
-                state=state,
-                cookie_str=cookie_str,
-                bg3_model=prep["bg3_model"],
-                mode_id=prep["mode_id"],
-                effort=prep["effort"],
-                transport=prep["transport"],
-                feature_mode=prep["feature_mode"],
-                conversation_id=prep["conversation_id"],
-                attachments=attachments or None,
+                media_items=prep["media_items"],
                 tool_nonce=prep["tool_nonce"],
                 allowed_tool_names=prep["allowed_tool_names"],
+                has_tools=bool(prep.get("tools")),
+                resolve_effort_fn=resolve_eff_fn,
             )
-            if self._upstream_failed(result):
-                raise map_upstream_error_to_vertex(result)
+            result = outcome["result"]
+            canonical_model = outcome["canonical_model"]
+            active_inc_thoughts = outcome["include_thoughts"]
             summary = result["summary"]
             raw_answer = str(summary.get("text") or "")
-            matched_stop_seq: str | None = None
             if prep["stop_sequences"]:
                 sf = StopSequenceFilter(prep["stop_sequences"])
                 raw_answer = sf.push(raw_answer) + sf.flush()
-                if sf.stopped:
-                    matched_stop_seq = sf.matched_sequence
             thought_text = "\n".join(str(t) for t in (summary.get("thoughts") or []) if t)
             tc_parser = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
             v1, c1 = tc_parser.feed(raw_answer)
@@ -2942,7 +3236,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         def _emit_thought(delta_t: str) -> None:
             nonlocal rs_open, rs_idx, out_idx, cur_rs_id
             emitted_thought_parts.append(delta_t)
-            if not prep["include_thoughts"]:
+            if not active_inc_thoughts:
                 return
             _close_message_if_open()
             if not rs_open:
@@ -2986,50 +3280,72 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 _send_event("response.output_item.done", {"output_index": c_idx, "item": done_fc})
                 streamed_output_items.append(done_fc)
 
-        def _on_frame(snap: dict[str, Any], _raw: dict[str, Any]) -> None:
-            if cancel_event.is_set():
-                return
-            t_d, a_d = tracker.next_deltas(snap)
-            if t_d:
-                _emit_thought(t_d)
-            if a_d:
-                filtered = stop_filter.push(a_d)
-                if filtered:
-                    vis_d, r_calls = tc_parser.feed(filtered)
-                    if vis_d:
-                        _emit_text(vis_d)
-                    if r_calls:
-                        _emit_fcalls(r_calls)
-                if stop_filter.stopped:
-                    cancel_event.set()
+        def _make_oai_resp_hooks(
+            cand_canonical: str, cand_inc_thoughts: bool
+        ) -> tuple[
+            Callable[[dict[str, Any], dict[str, Any]], None],
+            threading.Event,
+            Callable[[], tuple[bool, bool, bool]],
+        ]:
+            nonlocal tracker, stop_filter, tc_parser, cancel_event, out_idx, rs_open, msg_open, canonical_model, active_inc_thoughts
+            tracker = IncrementalFrameDeltaTracker()
+            stop_filter = StopSequenceFilter(prep["stop_sequences"])
+            tc_parser = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
+            cancel_event = threading.Event()
+            out_idx = 0
+            rs_open = False
+            msg_open = False
+            cur_rs_parts.clear()
+            cur_msg_parts.clear()
+            streamed_output_items.clear()
+            emitted_thought_parts.clear()
+            emitted_answer_parts.clear()
+            canonical_model = cand_canonical
+            active_inc_thoughts = cand_inc_thoughts
 
-        result = self._run_guarded_upstream_turn(
+            def _on_frame(snap: dict[str, Any], _raw: dict[str, Any]) -> None:
+                if cancel_event.is_set():
+                    return
+                t_d, a_d = tracker.next_deltas(snap)
+                if t_d:
+                    _emit_thought(t_d)
+                if a_d:
+                    filtered = stop_filter.push(a_d)
+                    if filtered:
+                        vis_d, r_calls = tc_parser.feed(filtered)
+                        if vis_d:
+                            _emit_text(vis_d)
+                        if r_calls:
+                            _emit_fcalls(r_calls)
+                    if stop_filter.stopped:
+                        cancel_event.set()
+
+            return _on_frame, cancel_event, lambda: (headers_committed, client_disconnected, stop_filter.stopped)
+
+        outcome = self._execute_pooled_gateway_turn(
+            protocol="openai",
+            raw_model=raw_model,
+            cfg=cfg,
+            fallback_state=state,
+            fallback_cookie=cookie_str,
             prompt=prep["prompt"],
-            state=state,
-            cookie_str=cookie_str,
-            bg3_model=prep["bg3_model"],
-            mode_id=prep["mode_id"],
-            effort=prep["effort"],
-            transport=prep["transport"],
-            feature_mode=prep["feature_mode"],
-            conversation_id=prep["conversation_id"],
-            attachments=attachments or None,
+            media_items=prep["media_items"],
             tool_nonce=prep["tool_nonce"],
             allowed_tool_names=prep["allowed_tool_names"],
-            on_frame=_on_frame,
-            cancel_event=cancel_event,
+            has_tools=bool(prep.get("tools")),
+            resolve_effort_fn=resolve_eff_fn,
+            make_stream_hooks_fn=_make_oai_resp_hooks,
         )
 
-        if client_disconnected:
+        if outcome["client_disconnected"]:
             self.close_connection = True
             return 499
 
-        upstream_failed = self._upstream_failed(result) and not stop_filter.stopped
-        if not headers_committed and upstream_failed:
-            raise map_upstream_error_to_vertex(result)
+        result = outcome["result"]
+        upstream_failed = outcome["upstream_failed"]
 
         summary = result.get("summary") or {}
-        if not emitted_thought_parts and prep["include_thoughts"]:
+        if not emitted_thought_parts and active_inc_thoughts:
             ft = "\n".join(str(t) for t in (summary.get("thoughts") or []) if t)
             if ft:
                 _emit_thought(ft)
@@ -3121,31 +3437,31 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         state: dict[str, Any],
         cookie_str: str,
     ) -> int:
-        prep = self._prepare_compat_protocol_turn(
-            "anthropic", mb.compile_anthropic_messages_to_prompt, body, cfg, state, cookie_str
+        raw_model, prep, resolve_eff_fn = self._compile_compat_request_payload(
+            mb.compile_anthropic_messages_to_prompt, body, cfg
         )
-        attachments, cookie_str = self._upload_prep_attachments(prep, state, cookie_str, protocol="anthropic")
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
-        canonical_model = prep["canonical_model"]
+        canonical_model = raw_model or "gemini-auto"
+        active_inc_thoughts = bool(prep["include_thoughts"])
         input_toks = estimate_prompt_and_media_tokens(prep["prompt"], prep.get("media_items"))
 
         if not prep["stream"]:
-            result = self._run_guarded_upstream_turn(
+            outcome = self._execute_pooled_gateway_turn(
+                protocol="anthropic",
+                raw_model=raw_model,
+                cfg=cfg,
+                fallback_state=state,
+                fallback_cookie=cookie_str,
                 prompt=prep["prompt"],
-                state=state,
-                cookie_str=cookie_str,
-                bg3_model=prep["bg3_model"],
-                mode_id=prep["mode_id"],
-                effort=prep["effort"],
-                transport=prep["transport"],
-                feature_mode=prep["feature_mode"],
-                conversation_id=prep["conversation_id"],
-                attachments=attachments or None,
+                media_items=prep["media_items"],
                 tool_nonce=prep["tool_nonce"],
                 allowed_tool_names=prep["allowed_tool_names"],
+                has_tools=bool(prep.get("tools")),
+                resolve_effort_fn=resolve_eff_fn,
             )
-            if self._upstream_failed(result):
-                raise map_upstream_error_to_vertex(result)
+            result = outcome["result"]
+            canonical_model = outcome["canonical_model"]
+            active_inc_thoughts = outcome["include_thoughts"]
 
             summary = result["summary"]
             raw_answer = str(summary.get("text") or "")
@@ -3164,7 +3480,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             tool_calls = c1 + c2
 
             content_blocks: list[dict[str, Any]] = []
-            if prep["include_thoughts"] and thought_text:
+            if active_inc_thoughts and thought_text:
                 content_blocks.append({
                     "type": "thinking",
                     "thinking": thought_text,
@@ -3182,7 +3498,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
 
             out_toks = (
                 estimate_tokens(clean_text)
-                + (estimate_tokens(thought_text) if (prep["include_thoughts"] and thought_text) else 0)
+                + (estimate_tokens(thought_text) if (active_inc_thoughts and thought_text) else 0)
                 + sum(estimate_tokens(tc["arguments_json"]) for tc in tool_calls)
             )
             payload = {
@@ -3275,7 +3591,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         def _emit_thinking_delta(td: str) -> None:
             nonlocal next_block_idx, active_block_type, active_block_idx
             emitted_thought_parts.append(td)
-            if not prep["include_thoughts"]:
+            if not active_inc_thoughts:
                 return
             if active_block_type != "thinking":
                 _close_active_block()
@@ -3353,50 +3669,69 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
                 _write_sse_event("content_block_stop", {"type": "content_block_stop", "index": b_idx})
 
-        def _on_frame(snap: dict[str, Any], _raw: dict[str, Any]) -> None:
-            if cancel_event.is_set():
-                return
-            t_d, a_d = tracker.next_deltas(snap)
-            if t_d:
-                _emit_thinking_delta(t_d)
-            if a_d:
-                filtered = stop_filter.push(a_d)
-                if filtered:
-                    vis_d, r_calls = tc_parser.feed(filtered)
-                    if vis_d:
-                        _emit_text_delta(vis_d)
-                    if r_calls:
-                        _emit_tool_use_blocks(r_calls)
-                if stop_filter.stopped:
-                    cancel_event.set()
+        def _make_anth_hooks(
+            cand_canonical: str, cand_inc_thoughts: bool
+        ) -> tuple[
+            Callable[[dict[str, Any], dict[str, Any]], None],
+            threading.Event,
+            Callable[[], tuple[bool, bool, bool]],
+        ]:
+            nonlocal tracker, stop_filter, tc_parser, cancel_event, next_block_idx, active_block_type, active_block_idx, canonical_model, active_inc_thoughts
+            tracker = IncrementalFrameDeltaTracker()
+            stop_filter = StopSequenceFilter(prep["stop_sequences"])
+            tc_parser = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
+            cancel_event = threading.Event()
+            next_block_idx = 0
+            active_block_type = None
+            active_block_idx = -1
+            emitted_thought_parts.clear()
+            emitted_answer_parts.clear()
+            canonical_model = cand_canonical
+            active_inc_thoughts = cand_inc_thoughts
 
-        result = self._run_guarded_upstream_turn(
+            def _on_frame(snap: dict[str, Any], _raw: dict[str, Any]) -> None:
+                if cancel_event.is_set():
+                    return
+                t_d, a_d = tracker.next_deltas(snap)
+                if t_d:
+                    _emit_thinking_delta(t_d)
+                if a_d:
+                    filtered = stop_filter.push(a_d)
+                    if filtered:
+                        vis_d, r_calls = tc_parser.feed(filtered)
+                        if vis_d:
+                            _emit_text_delta(vis_d)
+                        if r_calls:
+                            _emit_tool_use_blocks(r_calls)
+                    if stop_filter.stopped:
+                        cancel_event.set()
+
+            return _on_frame, cancel_event, lambda: (headers_committed, client_disconnected, stop_filter.stopped)
+
+        outcome = self._execute_pooled_gateway_turn(
+            protocol="anthropic",
+            raw_model=raw_model,
+            cfg=cfg,
+            fallback_state=state,
+            fallback_cookie=cookie_str,
             prompt=prep["prompt"],
-            state=state,
-            cookie_str=cookie_str,
-            bg3_model=prep["bg3_model"],
-            mode_id=prep["mode_id"],
-            effort=prep["effort"],
-            transport=prep["transport"],
-            feature_mode=prep["feature_mode"],
-            conversation_id=prep["conversation_id"],
-            attachments=attachments or None,
+            media_items=prep["media_items"],
             tool_nonce=prep["tool_nonce"],
             allowed_tool_names=prep["allowed_tool_names"],
-            on_frame=_on_frame,
-            cancel_event=cancel_event,
+            has_tools=bool(prep.get("tools")),
+            resolve_effort_fn=resolve_eff_fn,
+            make_stream_hooks_fn=_make_anth_hooks,
         )
 
-        if client_disconnected:
+        if outcome["client_disconnected"]:
             self.close_connection = True
             return 499
 
-        upstream_failed = self._upstream_failed(result) and not stop_filter.stopped
-        if not headers_committed and upstream_failed:
-            raise map_upstream_error_to_vertex(result)
+        result = outcome["result"]
+        upstream_failed = outcome["upstream_failed"]
 
         summary = result.get("summary") or {}
-        if not emitted_thought_parts and prep["include_thoughts"]:
+        if not emitted_thought_parts and active_inc_thoughts:
             ft = "\n".join(str(t) for t in (summary.get("thoughts") or []) if t)
             if ft:
                 _emit_thinking_delta(ft)

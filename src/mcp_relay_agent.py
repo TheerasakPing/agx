@@ -241,9 +241,24 @@ def _clean_slug(raw: str) -> str:
     return s or "auto"
 
 
+def _load_effective_relay_state(state: dict[str, Any] | None = None) -> dict[str, Any]:
+    """加载用于构造 `/gemini-web*` 下拉菜单的有效账号状态（启用多账号池时自动合并池内全部可用模型）。"""
+    if isinstance(state, dict):
+        return state
+    base_st = ga.load_state()
+    try:
+        import account_pool as _ap
+
+        if _ap.has_pool_accounts():
+            return _ap.build_merged_pool_state(base_st)
+    except Exception:  # noqa: BLE001
+        pass
+    return base_st
+
+
 def build_account_relay_presets(state: dict[str, Any] | None = None) -> list[dict[str, str]]:
-    """按当前账号 `available_models` 动态构造下拉菜单与 Subagent 预设列表（离线时回退标准预设）。"""
-    st = state if isinstance(state, dict) else ga.load_state()
+    """按当前账号（或多账号池聚合视图）`available_models` 动态构造下拉菜单与 Subagent 预设列表（离线时回退标准预设）。"""
+    st = _load_effective_relay_state(state)
     avail = st.get("available_models") if isinstance(st, dict) else None
 
     eff_label_by_cat = {
@@ -600,7 +615,7 @@ def materialize_antigravity_plugin(
     agy_model_tier: str = "flash_lite",
 ) -> Path:
     """生成通过 `agy plugin validate --strict` 校验的账号自适应 `agx-relay` 插件目录。"""
-    st = state if isinstance(state, dict) else ga.load_state()
+    st = _load_effective_relay_state(state)
     presets = build_account_relay_presets(st)
     agent_specs = _build_agent_specs(presets)
 
@@ -849,7 +864,7 @@ def install_claude_code_agents(
     state: dict[str, Any] | None = None,
 ) -> list[Path]:
     """为 Claude Code 安装 `haiku` 轻量 Subagent (`gemini-web*.md`)、下拉斜杠命令与 `UserPromptSubmit` 持久转发钩子。"""
-    st = state if isinstance(state, dict) else ga.load_state()
+    st = _load_effective_relay_state(state)
     presets = build_account_relay_presets(st)
     agent_specs = _build_agent_specs(presets)
 
@@ -966,7 +981,7 @@ def _cmd_mcp_agent(args: argparse.Namespace) -> int:
     pal = ga.get_palette(args)
     action = args.agent_action
     target = args.target
-    state = ga.load_state()
+    state = _load_effective_relay_state()
     presets = build_account_relay_presets(state)
 
     if action == "build":

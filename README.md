@@ -24,7 +24,7 @@
 Install and configure agx on my machine so I can 2x my Antigravity / Gemini quota. Pause only if macOS Keychain prompts for permission, if I need to paste a fallback browser cURL, or click a Tailscale link:
 
 1. Run `./install.sh` in the agx repo and verify `agx --help`.
-2. Run `agx login` — on macOS/Linux it automatically scans local Chromium browsers (Chrome / Arc / Brave / Edge) for `.google.com` sessions, enables seamless auto-renewal, and dynamically adapts to the highest model tier & `/agent` or `/app` capability on my account (use `agx config` if a proxy or multi-account `authuser` is needed).
+2. Run `agx login` — on macOS/Linux it automatically scans local Chromium browsers (Chrome / Arc / Brave / Edge / BrowserOS) for `.google.com` sessions; on Windows run `agx login --cdp-login` once for headless CDP auto-renewal (add extra Google accounts anytime via `agx account add` for mixed-tier routing & 429 auto-failover).
 3. Run `agx mcp-agent install` to install the `agx-relay` plugin (generates `/gemini-web*` dropdown model items tailored to my account's live models + `flash_lite` Subagent quota-saving forwarder) and register `"agx": {"command": "agx", "args": ["mcp-serve"]}` into `~/.gemini/config/mcp_config.json` safely.
 4. If I also need remote HTTPS MCP access via Tailscale: run `agx mcp-http start --daemon --idle-timeout 60`, run `agx mcp-http funnel on` (show me any Tailscale auth URL if prompted), mint a test token with `agx mcp-http token --ttl 30m`, and print the URL + `tailscale funnel off` teardown command.
 ```
@@ -105,6 +105,8 @@ agx                                              # Full-screen TUI (trackpad his
 agx resume [keyword]                             # Search & resume 40-200 turns of web history (auto-heals expired Chrome session)
 agx -r https://share.gemini.google/ExAmPlEShArE  # Continue from share short link / URL / c_xxx (add --classic for native scrollback)
 agx chat "Audit @src/mcp_http.py @ui.png"        # One-shot CLI (@file inlines text & uploads images/PDFs; --output-format json)
+agx login --cdp-login                            # Windows / cross-platform dedicated Profile login + automatic headless CDP renewal
+agx account add && agx account list              # Multi-account pool (Plus/Pro/Ultra tier routing, `agx account use <name>` & 429 auto-failover)
 agx lang en                                      # Switch UI language (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; also --lang / /lang)
 ```
 
@@ -113,7 +115,7 @@ agx lang en                                      # Switch UI language (auto|en|z
 | `Trackpad / ↑↓` / `Option+↑↓` | Smooth history scroll via `DECSET 1007` (keeps left-click drag-to-copy intact) / Cycle input history |
 | `Shift+Tab` / `Ctrl+O` / `Ctrl+Q` | Cycle effort (`auto..max`) / Toggle `∴ Thinking` tree (`expanded/compact/off`) / Instant quit |
 | `Ctrl+P` / `/resume` / `/more [N]` | Answer `151`/`154` cards / Switch web chats / Load up to `200` earlier turns (`/top`, `/bottom`) |
-| `/copy [code\|N]` / `/export` | Copy cleaned reply or N-th code block / Export `0600` Markdown |
+| `/account` / `/copy [code\|N]` / `/export` | View or switch multi-account pool slots / Copy cleaned reply or N-th code block / Export `0600` Markdown |
 
 **Zero-Trust Public Security**
 

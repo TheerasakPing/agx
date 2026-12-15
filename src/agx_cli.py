@@ -2153,25 +2153,92 @@ def upload_scotty_blob(
     return blob_id
 
 
-def _try_auto_refresh_session(state: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
-    """尝试从已绑定的本机 Chrome 或 CDP Profile 自动续期 Google 会话 Cookie。"""
-    try:
-        import chrome_cookie as _cc
+def _try_auto_refresh_session(
+    state: dict[str, Any],
+    *,
+    cookie_file: Path | None = None,
+    state_file: Path | None = None,
+    profile_dir: Path | None = None,
+    expected_email: str = "",
+) -> tuple[bool, str, dict[str, Any]]:
+    """根据 cookie_source.mode 智能调度本机 Chrome 或无头 CDP Profile 自动续期 Google 会话 Cookie。"""
+    st = state if isinstance(state, dict) else {}
+    src = st.get("cookie_source") if isinstance(st.get("cookie_source"), dict) else {}
+    mode = str(src.get("mode") or "").strip().lower()
 
-        ref_ok, new_ck, new_st = _cc.try_auto_refresh_from_chrome(state)
-        if ref_ok and new_ck:
-            return True, new_ck, new_st
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        import cdp_cookie as _cdp  # type: ignore[import-not-found]
+    eff_cf = (
+        Path(cookie_file).expanduser()
+        if cookie_file is not None
+        else (Path(str(st["_cookie_file"])).expanduser() if st.get("_cookie_file") else None)
+    )
+    eff_sf = (
+        Path(state_file).expanduser()
+        if state_file is not None
+        else (Path(str(st["_state_file"])).expanduser() if st.get("_state_file") else None)
+    )
+    eff_prof = (
+        Path(profile_dir).expanduser()
+        if profile_dir is not None
+        else (
+            Path(str(src["profile_dir"])).expanduser()
+            if src.get("profile_dir")
+            else (Path(str(st["_account_dir"])).expanduser() / "cdp-profile" if st.get("_account_dir") else None)
+        )
+    )
+    exp_em = str(expected_email or "").strip()
 
-        ref_ok2, new_ck2, new_st2 = _cdp.try_auto_refresh_from_cdp(state)
-        if ref_ok2 and new_ck2:
-            return True, new_ck2, new_st2
-    except Exception:  # noqa: BLE001
-        pass
-    return False, "", {}
+    def _run_chrome() -> tuple[bool, str, dict[str, Any]]:
+        try:
+            import chrome_cookie as _cc
+
+            ref_ok, new_ck, new_st = _cc.try_auto_refresh_from_chrome(
+                st,
+                cookie_file=eff_cf,
+                state_file=eff_sf,
+                expected_email=exp_em,
+            )
+            if ref_ok and new_ck:
+                out_st = dict(new_st)
+                out_st["_refreshed_cookie"] = new_ck
+                return True, new_ck, out_st
+        except Exception:  # noqa: BLE001
+            pass
+        return False, "", {}
+
+    def _run_cdp() -> tuple[bool, str, dict[str, Any]]:
+        try:
+            import cdp_cookie as _cdp
+
+            cdp_in = dict(st)
+            if exp_em and not cdp_in.get("email"):
+                cdp_in["email"] = exp_em
+            ref_ok2, new_ck2, new_st2 = _cdp.try_auto_refresh_from_cdp(
+                cdp_in,
+                cookie_file=eff_cf,
+                state_file=eff_sf,
+                profile_dir=eff_prof,
+            )
+            if ref_ok2 and new_ck2:
+                got_em = str(new_st2.get("email") or "").strip().lower()
+                if exp_em and got_em and got_em != exp_em.lower():
+                    return False, "", {}
+                out_st2 = dict(new_st2)
+                out_st2["_refreshed_cookie"] = new_ck2
+                return True, new_ck2, out_st2
+        except Exception:  # noqa: BLE001
+            pass
+        return False, "", {}
+
+    if mode == "cdp":
+        ok1, ck1, st1 = _run_cdp()
+        if ok1:
+            return True, ck1, st1
+        return _run_chrome()
+
+    ok1, ck1, st1 = _run_chrome()
+    if ok1:
+        return True, ck1, st1
+    return _run_cdp()
 
 
 def upload_media_attachments(
@@ -2229,9 +2296,23 @@ def upload_media_attachments(
         return _upload_all(state, cookie_str, use_cache=True)
     except ScottyUploadError as exc:
         if exc.status_code in (401, 403):
-            ref_ok, new_ck, new_st = _try_auto_refresh_session(state)
+            slot_cf = Path(str(state["_cookie_file"])).expanduser() if state.get("_cookie_file") else None
+            slot_sf = Path(str(state["_state_file"])).expanduser() if state.get("_state_file") else None
+            slot_prof = (
+                Path(str(state["_account_dir"])).expanduser() / "cdp-profile"
+                if state.get("_account_dir")
+                else None
+            )
+            ref_ok, new_ck, new_st = _try_auto_refresh_session(
+                state,
+                cookie_file=slot_cf,
+                state_file=slot_sf,
+                profile_dir=slot_prof,
+                expected_email=str(state.get("email") or "").strip(),
+            )
             if ref_ok and new_ck:
                 state.update(new_st)
+                state["_refreshed_cookie"] = new_ck
                 invalidate_scotty_blob_cache()
                 return _upload_all(state, new_ck, use_cache=False)
         raise
@@ -2379,12 +2460,78 @@ def get_effective_defaults(state: dict[str, Any]) -> dict[str, str]:
     return merged
 
 
+_TRANSIENT_RUNTIME_STATE_KEYS = frozenset({
+    "_account_name",
+    "_account_dir",
+    "_cookie_file",
+    "_state_file",
+    "_refreshed_cookie",
+})
+
+
+def _strip_transient_state_keys(state: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in state.items() if k not in _TRANSIENT_RUNTIME_STATE_KEYS}
+
+
+def _decorate_slot_state(slot: Any, base_state: dict[str, Any] | None = None) -> dict[str, Any]:
+    st = dict(base_state if isinstance(base_state, dict) else slot.state)
+    st["_account_name"] = slot.name
+    st["_account_dir"] = str(slot.account_dir)
+    st["_cookie_file"] = str(slot.cookie_file)
+    st["_state_file"] = str(slot.state_file)
+    return st
+
+
+def _read_state_file_raw(target_sf: Path) -> dict[str, Any]:
+    if not target_sf.is_file():
+        return {}
+    try:
+        loaded = json.loads(target_sf.read_text(encoding="utf-8"))
+        return _strip_transient_state_keys(loaded) if isinstance(loaded, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _persist_state_for_target(
+    state: dict[str, Any],
+    *,
+    update_xsrf: str | None = None,
+    update_last_conversation: dict[str, Any] | None = None,
+    write_env_if_root: bool = False,
+) -> None:
+    """按 state 绑定的 `_state_file` 定向落盘运行时字段（非根槽位绝不污染全局根 `session_state.json`）。"""
+    raw_sf = str(state.get("_state_file") or "").strip()
+    target_sf = Path(raw_sf).expanduser() if raw_sf else STATE_FILE
+    is_root = target_sf.resolve() == STATE_FILE.resolve()
+    if is_root:
+        with _state_flock():
+            disk_st = load_state()
+            base_st = _strip_transient_state_keys(disk_st if disk_st else state)
+            if update_xsrf is not None:
+                base_st["graphql_xsrf"] = update_xsrf
+            if update_last_conversation is not None:
+                base_st["last_conversation"] = update_last_conversation
+            save_state(base_st)
+            if write_env_if_root:
+                save_env_file(base_st)
+        return
+
+    disk_slot = _read_state_file_raw(target_sf)
+    base_slot = dict(disk_slot if disk_slot else _strip_transient_state_keys(state))
+    if update_xsrf is not None:
+        base_slot["graphql_xsrf"] = update_xsrf
+    if update_last_conversation is not None:
+        base_slot["last_conversation"] = update_last_conversation
+    write_secret_file(target_sf, json.dumps(base_slot, ensure_ascii=False, indent=2) + "\n")
+
+
 def save_state(state: dict[str, Any]) -> None:
     """保存会话状态并保持 0600 权限（受跨进程排他锁保护）。"""
+    clean = _strip_transient_state_keys(state)
     with _state_flock():
         write_secret_file(
             STATE_FILE,
-            json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+            json.dumps(clean, ensure_ascii=False, indent=2) + "\n",
         )
 
 
@@ -2878,6 +3025,9 @@ def perform_sync(
     authuser_override: str | None = None,
     palette: AnsiPalette | None = None,
     quiet: bool = False,
+    *,
+    state_file: Path | None = None,
+    write_env: bool = True,
 ) -> dict[str, Any]:
     """抓取 /agent 页面、GraphQL XSRF 与可用模型列表，并写入本地配置缓存。"""
     pal = palette or AnsiPalette("auto")
@@ -2890,9 +3040,12 @@ def perform_sync(
             )
         )
 
+    target_sf = Path(state_file).expanduser() if state_file is not None else STATE_FILE
+    is_root_state = target_sf.resolve() == STATE_FILE.resolve()
+
     cookies = cookie_to_dict(cookie_str)
     health = check_cookie_health(cookies)
-    prev = load_state()
+    prev = load_state() if is_root_state else _read_state_file_raw(target_sf)
     ucfg = _load_user_cfg()
     auth_cfg = ucfg.get("auth") if isinstance(ucfg.get("auth"), dict) else {}
     proto_cfg = ucfg.get("protocol") if isinstance(ucfg.get("protocol"), dict) else {}
@@ -3030,13 +3183,23 @@ def perform_sync(
     }
     if detected_gql_sig:
         state["gql_sub_signature"] = detected_gql_sig
-    with _state_flock():
-        latest_prev = load_state() or prev
+    if is_root_state:
+        with _state_flock():
+            latest_prev = load_state() or prev
+            for keep_key in ("last_conversation", "defaults", "cookie_source"):
+                if keep_key in latest_prev:
+                    state[keep_key] = latest_prev[keep_key]
+            save_state(state)
+            if write_env:
+                save_env_file(state)
+    else:
+        latest_prev = _read_state_file_raw(target_sf) or prev
         for keep_key in ("last_conversation", "defaults", "cookie_source"):
             if keep_key in latest_prev:
                 state[keep_key] = latest_prev[keep_key]
-        save_state(state)
-        save_env_file(state)
+        write_secret_file(target_sf, json.dumps(_strip_transient_state_keys(state), ensure_ascii=False, indent=2) + "\n")
+        if write_env:
+            save_env_file(state)
     if not quiet:
         print_sync_report(state, show_secrets=show_secrets, palette=pal)
     return state
@@ -3959,24 +4122,25 @@ def summarize_graphql_items(
                 status_updates.append(s)
 
     if conv_id and persist_conversation:
-        with _state_flock():
-            disk_state = load_state()
-            base_st = disk_state if disk_state else state
-            prev_last = base_st.get("last_conversation", {}) if isinstance(base_st.get("last_conversation"), dict) else {}
-            same_conv = prev_last.get("conversationId") == conv_id
-            if not (same_conv and not req_id and not resp_id and not latest_text and errors):
-                last_conv: dict[str, str] = {"conversationId": conv_id}
-                if req_id:
-                    last_conv["parentRequestId"] = req_id
-                elif same_conv and prev_last.get("parentRequestId"):
-                    last_conv["parentRequestId"] = str(prev_last["parentRequestId"])
-                if resp_id:
-                    last_conv["parentResponseId"] = resp_id
-                elif same_conv and prev_last.get("parentResponseId"):
-                    last_conv["parentResponseId"] = str(prev_last["parentResponseId"])
-                state["last_conversation"] = last_conv
-                base_st["last_conversation"] = last_conv
-                save_state(base_st)
+        raw_sf = str(state.get("_state_file") or "").strip()
+        target_sf = Path(raw_sf).expanduser() if raw_sf else STATE_FILE
+        is_root = target_sf.resolve() == STATE_FILE.resolve()
+        disk_state = load_state() if is_root else _read_state_file_raw(target_sf)
+        base_st = disk_state if disk_state else state
+        prev_last = base_st.get("last_conversation", {}) if isinstance(base_st.get("last_conversation"), dict) else {}
+        same_conv = prev_last.get("conversationId") == conv_id
+        if not (same_conv and not req_id and not resp_id and not latest_text and errors):
+            last_conv: dict[str, str] = {"conversationId": conv_id}
+            if req_id:
+                last_conv["parentRequestId"] = req_id
+            elif same_conv and prev_last.get("parentRequestId"):
+                last_conv["parentRequestId"] = str(prev_last["parentRequestId"])
+            if resp_id:
+                last_conv["parentResponseId"] = resp_id
+            elif same_conv and prev_last.get("parentResponseId"):
+                last_conv["parentResponseId"] = str(prev_last["parentResponseId"])
+            state["last_conversation"] = last_conv
+            _persist_state_for_target(state, update_last_conversation=last_conv)
 
     return {
         "phases": phases,
@@ -4573,6 +4737,7 @@ def _finalize_chat_turn(
     raw_preview: str = "",
     webchannel_sid: str = "",
     cookie_str: str = "",
+    persist_conversation: bool = True,
 ) -> int:
     """统一收尾单轮对话输出（兼容经典详细摘要与交互式紧凑底栏）。"""
     elapsed = max(0.0, time.monotonic() - turn_t0)
@@ -4592,7 +4757,7 @@ def _finalize_chat_turn(
                 s,
                 state,
                 cookie_str,
-                persist_conversation=True,
+                persist_conversation=persist_conversation,
                 wait_for_completion_seconds=poll_budget,
             )
         except Exception:  # noqa: BLE001
@@ -4615,10 +4780,18 @@ def _finalize_chat_turn(
                     print(i18n.tr(f"WebChannel 请求超过 {eff_to}s 超时且未收到事件载荷。"), file=sys.stderr)
                 print(i18n.tr(f"未捕获到事件载荷，原始下行片段: {raw_preview[:400]}"))
             if result_out is not None:
-                result_out.update({"summary": {}, "meta": meta, "elapsed": elapsed, "failed": True})
+                result_out.update({
+                    "summary": {},
+                    "meta": meta,
+                    "elapsed": elapsed,
+                    "failed": True,
+                    "http_status": http_status,
+                    "timed_out": timed_out,
+                    "emitted_text": live_printer.emitted_text,
+                })
             return 1
 
-        summary = _hydrate(summarize_graphql_items(collected_items, state))
+        summary = _hydrate(summarize_graphql_items(collected_items, state, persist_conversation=persist_conversation))
         live_printer.speed_tracker.finalize_with_text(str(summary.get("text") or ""))
         tel = live_printer.speed_tracker.snapshot(finished=True)
         summary["telemetry"] = tel
@@ -4639,7 +4812,16 @@ def _finalize_chat_turn(
             print(f"{pal.meta('生成遥测:')} {pal.model(' · '.join(tel_badges))} {pal.meta(f'· 总 {elapsed:.1f}s')}")
         failed = timed_out or summary_is_failure(summary, http_status=http_status)
         if result_out is not None:
-            result_out.update({"summary": summary, "meta": meta, "elapsed": elapsed, "failed": failed, "telemetry": tel})
+            result_out.update({
+                "summary": summary,
+                "meta": meta,
+                "elapsed": elapsed,
+                "failed": failed,
+                "telemetry": tel,
+                "http_status": http_status,
+                "timed_out": timed_out,
+                "emitted_text": live_printer.emitted_text,
+            })
         if timed_out:
             label = i18n.tr("流式连接") if channel_label == "http" else i18n.tr("WebChannel 流式连接")
             print(i18n.tr(f"警告: {label}达到 {eff_to}s 超时限制，上方为已捕获的部分结果。"), file=sys.stderr)
@@ -4663,10 +4845,18 @@ def _finalize_chat_turn(
         foot = f"{meta['model_display']} · {meta.get('effort_input') or 'auto'} · {elapsed:.1f}s"
         print(f"  {pal.error('✗')} {pal.meta(foot)}\n")
         if result_out is not None:
-            result_out.update({"summary": {}, "meta": meta, "elapsed": elapsed, "failed": True})
+            result_out.update({
+                "summary": {},
+                "meta": meta,
+                "elapsed": elapsed,
+                "failed": True,
+                "http_status": http_status,
+                "timed_out": timed_out,
+                "emitted_text": live_printer.emitted_text,
+            })
         return 1
 
-    summary = _hydrate(summarize_graphql_items(collected_items, state))
+    summary = _hydrate(summarize_graphql_items(collected_items, state, persist_conversation=persist_conversation))
     live_printer.speed_tracker.finalize_with_text(str(summary.get("text") or ""))
     tel = live_printer.speed_tracker.snapshot(finished=True)
     summary["telemetry"] = tel
@@ -4732,7 +4922,16 @@ def _finalize_chat_turn(
     print("")
 
     if result_out is not None:
-        result_out.update({"summary": summary, "meta": meta, "elapsed": elapsed, "failed": failed, "telemetry": tel})
+        result_out.update({
+            "summary": summary,
+            "meta": meta,
+            "elapsed": elapsed,
+            "failed": failed,
+            "telemetry": tel,
+            "http_status": http_status,
+            "timed_out": timed_out,
+            "emitted_text": live_printer.emitted_text,
+        })
     return 1 if failed else 0
 
 
@@ -4910,6 +5109,7 @@ def chat_http_mode(
     thinking_mode: str = "",
     result_out: dict[str, Any] | None = None,
     attachments: list[dict[str, Any]] | None = None,
+    persist_conversation: bool = True,
 ) -> int:
     """方案 A：通过 BG3 GraphQL HTTP executeSubscription 单条 curl 发起对话（含流式输出与 400 XSRF 自动刷新重试）。"""
     turn_t0 = time.monotonic()
@@ -4958,8 +5158,7 @@ def chat_http_mode(
             if fetched_xsrf:
                 xsrf = fetched_xsrf
                 state["graphql_xsrf"] = xsrf
-                save_state(state)
-                save_env_file(state)
+                _persist_state_for_target(state, update_xsrf=xsrf, write_env_if_root=True)
     except KeyboardInterrupt:
         return _handle_turn_interrupt(live_printer, pal, result_out)
 
@@ -5006,8 +5205,7 @@ def chat_http_mode(
             return _handle_turn_interrupt(live_printer, pal, result_out)
         if new_xsrf:
             state["graphql_xsrf"] = new_xsrf
-            save_state(state)
-            save_env_file(state)
+            _persist_state_for_target(state, update_xsrf=new_xsrf, write_env_if_root=True)
             live_printer = _new_printer()
             if interactive:
                 live_printer.on_tick()
@@ -5048,6 +5246,7 @@ def chat_http_mode(
         stderr_text=stderr_text,
         raw_preview=body_text,
         cookie_str=cookie_str,
+        persist_conversation=persist_conversation,
     )
 
 
@@ -5096,6 +5295,7 @@ def chat_webchannel_mode(
     thinking_mode: str = "",
     result_out: dict[str, Any] | None = None,
     attachments: list[dict[str, Any]] | None = None,
+    persist_conversation: bool = True,
 ) -> int:
     """方案 B：通过 BG3 WebChannel JSON (/v1/executeGraphqlStream) 三步双工发起对话。"""
     turn_t0 = time.monotonic()
@@ -5450,6 +5650,7 @@ def chat_webchannel_mode(
         raw_preview="".join(raw_chunks),
         webchannel_sid=sid,
         cookie_str=cookie_str,
+        persist_conversation=persist_conversation,
     )
 
 
@@ -5460,26 +5661,20 @@ def _refresh_xsrf_threadsafe(
     state: dict[str, Any],
     timeout: int = 20,
 ) -> str:
-    """并发安全地刷新 GraphQL XSRF 令牌（不覆盖用户现有会话坐标）。"""
+    """并发安全地刷新 GraphQL XSRF 令牌（不覆盖用户现有会话坐标，支持多账号池独立槽位）。"""
     with _XSRF_LOCK:
-        disk_state = load_state()
+        raw_sf = str(state.get("_state_file") or "").strip()
+        target_sf = Path(raw_sf).expanduser() if raw_sf else STATE_FILE
+        is_root = target_sf.resolve() == STATE_FILE.resolve()
+        disk_state = load_state() if is_root else _read_state_file_raw(target_sf)
         disk_xsrf = str(disk_state.get("graphql_xsrf") or "")
         if disk_xsrf and disk_xsrf != stale_xsrf:
             state["graphql_xsrf"] = disk_xsrf
             return disk_xsrf
         _, new_xsrf = fetch_graphql_xsrf(cookie_str=cookie_str, rpc_prefix=rpc_prefix, timeout=timeout)
         if new_xsrf:
-            with _state_flock():
-                latest = load_state()
-                if latest:
-                    latest["graphql_xsrf"] = new_xsrf
-                    save_state(latest)
-                    save_env_file(latest)
-                else:
-                    state["graphql_xsrf"] = new_xsrf
-                    save_state(state)
-                    save_env_file(state)
             state["graphql_xsrf"] = new_xsrf
+            _persist_state_for_target(state, update_xsrf=new_xsrf, write_env_if_root=True)
         return new_xsrf
 
 
@@ -5789,7 +5984,7 @@ def stream_gemini_turn(
             or not items
             or summary_is_failure(summary, http_status=http_status)
         )
-        # 若绑定了本地 Chrome 且遇到 1061 会话轮换过期，自动无感从 Chrome 刷新一次最新 Cookie 并重发
+        # 若绑定了本地 Chrome 或 CDP Profile 且遇到 1061 会话轮换过期，自动无感刷新一次最新 Cookie 并重发
         if (
             failed
             and not cancelled
@@ -5800,11 +5995,23 @@ def stream_gemini_turn(
             and _has_auth_expiry_error(summary, http_status)
         ):
             try:
-                import chrome_cookie as _cc
-
-                refreshed_ok, new_ck, new_st = _cc.try_auto_refresh_from_chrome(local_state)
+                slot_cf = Path(str(local_state["_cookie_file"])).expanduser() if local_state.get("_cookie_file") else None
+                slot_sf = Path(str(local_state["_state_file"])).expanduser() if local_state.get("_state_file") else None
+                slot_prof = (
+                    Path(str(local_state["_account_dir"])).expanduser() / "cdp-profile"
+                    if local_state.get("_account_dir")
+                    else None
+                )
+                refreshed_ok, new_ck, new_st = _try_auto_refresh_session(
+                    local_state,
+                    cookie_file=slot_cf,
+                    state_file=slot_sf,
+                    profile_dir=slot_prof,
+                    expected_email=str(local_state.get("email") or "").strip(),
+                )
                 if refreshed_ok and new_ck:
                     state.update(new_st)
+                    state["_refreshed_cookie"] = new_ck
                     if on_event is not None:
                         on_event("chrome_cookie_refreshed", True)
                     return stream_gemini_turn(
@@ -6200,6 +6407,61 @@ def stream_gemini_turn(
         state["last_conversation"] = local_state["last_conversation"]
     elapsed = max(0.0, time.monotonic() - turn_t0)
     failed = bool(cancelled or timed_out or not collected_items or summary_is_failure(summary))
+    if (
+        failed
+        and not cancelled
+        and not timed_out
+        and not _chrome_retried
+        and not allow_unauth
+        and not (summary.get("text") or "").strip()
+        and _has_auth_expiry_error(summary, "200" if collected_items else "")
+    ):
+        try:
+            slot_cf = Path(str(local_state["_cookie_file"])).expanduser() if local_state.get("_cookie_file") else None
+            slot_sf = Path(str(local_state["_state_file"])).expanduser() if local_state.get("_state_file") else None
+            slot_prof = (
+                Path(str(local_state["_account_dir"])).expanduser() / "cdp-profile"
+                if local_state.get("_account_dir")
+                else None
+            )
+            refreshed_ok, new_ck, new_st = _try_auto_refresh_session(
+                local_state,
+                cookie_file=slot_cf,
+                state_file=slot_sf,
+                profile_dir=slot_prof,
+                expected_email=str(local_state.get("email") or "").strip(),
+            )
+            if refreshed_ok and new_ck:
+                state.update(new_st)
+                state["_refreshed_cookie"] = new_ck
+                if on_event is not None:
+                    on_event("chrome_cookie_refreshed", True)
+                return stream_gemini_turn(
+                    prompt,
+                    state,
+                    new_ck,
+                    model=model,
+                    mode_id=mode_id,
+                    effort=effort,
+                    transport=transport,
+                    feature_mode=feature_mode,
+                    routing_variant_id=routing_variant_id,
+                    conversation_id=conversation_id,
+                    parent_request_id=parent_request_id,
+                    parent_response_id=parent_response_id,
+                    dm=dm,
+                    timeout=timeout,
+                    stall_timeout=stall_timeout,
+                    allow_unauth=allow_unauth,
+                    persist_conversation=persist_conversation,
+                    attachments=attachments,
+                    on_frame=on_frame,
+                    on_event=on_event,
+                    cancel_event=cancel_event,
+                    _chrome_retried=True,
+                )
+        except Exception:  # noqa: BLE001
+            pass
     return {
         "ok": not failed,
         "http_status": "200" if collected_items else "",
@@ -6214,6 +6476,213 @@ def stream_gemini_turn(
         "raw_preview": "".join(raw_chunks)[:600],
         "channel": "webchannel",
     }
+
+
+def _describe_pool_selection_error(requested_model: str, mode_id: str, preferred_account: str) -> str:
+    import account_pool as _ap
+
+    pref = str(preferred_account or "").strip()
+    if pref:
+        cfg = _ap.load_pool_config()
+        entry = next((a for a in (cfg.get("accounts") or []) if a["name"] == pref), None)
+        if entry is None:
+            return i18n.tr(f"账号池中不存在槽位 '{pref}'（运行 `agx account list` 查看已注册账号）。")
+        if not entry.get("enabled", True):
+            return i18n.tr(f"账号槽位 '{pref}' 当前已停用（运行 `agx account enable {pref}` 恢复）。")
+        return i18n.tr(f"账号槽位 '{pref}' 当前订阅不支持所请求的模型 '{requested_model or mode_id}'。")
+    unsat = _ap.describe_unsatisfied_model_accounts(requested_model, mode_id)
+    if unsat:
+        summary_s = ", ".join(f"{u['name']}({u['tier_badge']})" for u in unsat)
+        return i18n.tr(f"账号池中没有支持模型 '{requested_model or mode_id}' 的已启用账号（已过滤: {summary_s}）。")
+    return i18n.tr("账号池中当前没有可用的已启用账号。")
+
+
+def stream_gemini_turn_pooled(
+    prompt: str,
+    state: dict[str, Any],
+    cookie_str: str,
+    *,
+    preferred_account: str = "",
+    media_items: list[dict[str, Any]] | None = None,
+    attachments: list[dict[str, Any]] | None = None,
+    model: str | None = None,
+    mode_id: str | None = None,
+    effort: str | None = None,
+    transport: str | None = None,
+    feature_mode: str | None = None,
+    routing_variant_id: str | None = None,
+    conversation_id: str = "",
+    parent_request_id: str = "",
+    parent_response_id: str = "",
+    dm: bool = False,
+    timeout: int | None = None,
+    stall_timeout: float | None = None,
+    allow_unauth: bool = False,
+    persist_conversation: bool = True,
+    on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    on_event: Callable[[str, Any], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """多账号池感知的流式对话封装：按模型能力选路，未输出正文前遇 429/401/403/5xx 自动切换备用槽位并重传 Scotty 媒体。"""
+    import account_pool as _ap
+
+    pref = str(preferred_account or "").strip()
+    if not _ap.has_pool_accounts() and not pref:
+        eff_attachments = attachments
+        if media_items and not eff_attachments:
+            eff_attachments = upload_media_attachments(media_items, state, cookie_str)
+            if state.get("_refreshed_cookie"):
+                cookie_str = str(state["_refreshed_cookie"])
+        return stream_gemini_turn(
+            prompt,
+            state,
+            cookie_str,
+            model=model,
+            mode_id=mode_id,
+            effort=effort,
+            transport=transport,
+            feature_mode=feature_mode,
+            routing_variant_id=routing_variant_id,
+            conversation_id=conversation_id,
+            parent_request_id=parent_request_id,
+            parent_response_id=parent_response_id,
+            dm=dm,
+            timeout=timeout,
+            stall_timeout=stall_timeout,
+            allow_unauth=allow_unauth,
+            persist_conversation=persist_conversation,
+            attachments=eff_attachments or None,
+            on_frame=on_frame,
+            on_event=on_event,
+            cancel_event=cancel_event,
+        )
+
+    defaults = get_effective_defaults(state)
+    req_model = str(model if model is not None else defaults["model"]).strip()
+    req_mode_id = str(mode_id if mode_id is not None else ("" if model is not None else defaults["mode_id"])).strip()
+
+    candidates = _ap.select_candidate_slots(
+        requested_model=req_model,
+        mode_id=req_mode_id,
+        preferred_account=pref,
+    )
+    if not candidates:
+        msg = _describe_pool_selection_error(req_model, req_mode_id, pref)
+        return {
+            "ok": False,
+            "http_status": "400",
+            "summary": {"errors": [{"code": 400, "message": msg}], "text": "", "thoughts": []},
+            "telemetry": {},
+            "meta": {},
+            "elapsed": 0.0,
+            "timed_out": False,
+            "stall_timed_out": False,
+            "cancelled": False,
+            "stderr_text": msg,
+            "raw_preview": msg,
+            "channel": transport or "http",
+        }
+
+    last_res: dict[str, Any] = {}
+    for idx, slot in enumerate(candidates):
+        has_next = (idx + 1) < len(candidates)
+        slot_state = _decorate_slot_state(slot)
+        slot_cookie = slot.cookie_str
+        eff_persist = bool(persist_conversation and idx == 0)
+
+        slot_attachments: list[dict[str, Any]] | None = None
+        if media_items:
+            try:
+                slot_attachments = upload_media_attachments(media_items, slot_state, slot_cookie)
+                if slot_state.get("_refreshed_cookie"):
+                    slot_cookie = str(slot_state["_refreshed_cookie"])
+            except ScottyUploadError as exc:
+                can_fo, reason = _ap.classify_failover_error(scotty_status=exc.status_code)
+                if can_fo:
+                    _ap.record_account_failure(slot.name, reason)
+                    if has_next:
+                        if on_event is not None:
+                            on_event(
+                                "account_failover",
+                                {"from": slot.name, "to": candidates[idx + 1].name, "reason": reason},
+                            )
+                        continue
+                raise
+        elif idx == 0 and attachments:
+            slot_attachments = attachments
+
+        emitted_visible_text = False
+
+        def _wrapped_on_frame(snap: dict[str, Any], raw_ev: dict[str, Any]) -> None:
+            nonlocal emitted_visible_text
+            if (snap.get("text") or "").strip():
+                emitted_visible_text = True
+            if on_frame is not None:
+                on_frame(snap, raw_ev)
+
+        eff_conv = "" if idx > 0 else conversation_id
+        eff_preq = "" if idx > 0 else parent_request_id
+        eff_presp = "" if idx > 0 else parent_response_id
+
+        res = stream_gemini_turn(
+            prompt,
+            slot_state,
+            slot_cookie,
+            model=model,
+            mode_id=mode_id,
+            effort=effort,
+            transport=transport,
+            feature_mode=feature_mode,
+            routing_variant_id=routing_variant_id,
+            conversation_id=eff_conv,
+            parent_request_id=eff_preq,
+            parent_response_id=eff_presp,
+            dm=dm,
+            timeout=timeout,
+            stall_timeout=stall_timeout,
+            allow_unauth=allow_unauth,
+            persist_conversation=eff_persist,
+            attachments=slot_attachments or None,
+            on_frame=_wrapped_on_frame if on_frame is not None else None,
+            on_event=on_event,
+            cancel_event=cancel_event,
+        )
+        res["account_name"] = slot.name
+        res["failover_count"] = idx
+        last_res = res
+
+        summary = res.get("summary") or {}
+        refreshed_ck = str(slot_state.get("_refreshed_cookie") or "").strip() or None
+        if res.get("ok") and not summary_is_failure(summary, str(res.get("http_status") or "")):
+            _ap.record_account_success(slot.name)
+            _ap.save_slot_runtime_state(
+                slot,
+                slot_state,
+                cookie_str=refreshed_ck,
+                persist_conversation=eff_persist,
+            )
+            if idx == 0:
+                if eff_persist and "last_conversation" in slot_state:
+                    state["last_conversation"] = slot_state["last_conversation"]
+                if slot_state.get("graphql_xsrf"):
+                    state["graphql_xsrf"] = slot_state["graphql_xsrf"]
+                if refreshed_ck:
+                    state["_refreshed_cookie"] = refreshed_ck
+            return res
+
+        can_fo, reason = _ap.classify_failover_error(result=res)
+        if can_fo:
+            _ap.record_account_failure(slot.name, reason)
+            if has_next and not emitted_visible_text and not str(summary.get("text") or "").strip():
+                if on_event is not None:
+                    on_event(
+                        "account_failover",
+                        {"from": slot.name, "to": candidates[idx + 1].name, "reason": reason},
+                    )
+                continue
+        return res
+
+    return last_res
 
 
 def _has_system_clipboard() -> bool:
@@ -6551,9 +7020,31 @@ def cmd_set_cookie(args: argparse.Namespace) -> int:
     return 0
 
 
+def _sync_active_pool_slot_if_matching(cookie_str: str, state: dict[str, Any]) -> None:
+    """当多账号池已启用且根登录更新与当前 active 槽位属于同一身份时，保持 active 槽位镜像一致。"""
+    try:
+        import account_pool as _ap
+
+        if not _ap.has_pool_accounts():
+            return
+        cfg = _ap.load_pool_config()
+        act = str(cfg.get("active") or "").strip()
+        if not act:
+            return
+        slot = _ap.get_account_slot(act)
+        slot_em = str(slot.state.get("email") or "").strip().lower()
+        new_em = str(state.get("email") or "").strip().lower()
+        if not slot_em or not new_em or slot_em == new_em:
+            _ap.save_slot_runtime_state(slot, state, cookie_str=cookie_str or None, persist_conversation=True)
+            _ap.clear_account_cooldown(slot.name)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def cmd_login(args: argparse.Namespace) -> int:
-    """一键自动扫描本地 Chrome 登录态（macOS/Linux 默认优先）或从剪贴板/文件导入 Cookie 并自动同步。"""
+    """一键自动扫描本地 Chrome 登录态、CDP 专用 Profile 无感续期，或从剪贴板/文件导入 Cookie 并自动同步。"""
     pal = get_palette(args)
+    import cdp_cookie as _cdp
     import chrome_cookie as _cc
 
     ucfg = _load_user_cfg()
@@ -6561,7 +7052,7 @@ def cmd_login(args: argparse.Namespace) -> int:
 
     if getattr(args, "list_profiles", False):
         raw_b = getattr(args, "browser", None) or str(auth_cfg.get("browser") or "auto")
-        if raw_b == "auto":
+        if raw_b in ("auto", "cdp"):
             b_candidates = list(_cc.MACOS_BROWSERS if sys.platform == "darwin" else _cc.LINUX_BROWSERS)
         else:
             b_candidates = [raw_b]
@@ -6580,6 +7071,48 @@ def cmd_login(args: argparse.Namespace) -> int:
             return 1
         return 0
 
+    b_hint = getattr(args, "browser", None) or str(auth_cfg.get("browser") or "auto")
+    if getattr(args, "cdp_login", False):
+        ok_cdp_login, ck_cdp, st_cdp = _cdp.interactive_cdp_login(
+            browser_hint=b_hint,
+            authuser=str(args.authuser or ""),
+            palette=pal,
+            quiet=False,
+            timeout=max(60, int(getattr(args, "wait_seconds", 300) or 300)),
+        )
+        if ok_cdp_login:
+            _sync_active_pool_slot_if_matching(ck_cdp, st_cdp)
+            return 0
+        return 1
+
+    if getattr(args, "cdp", False):
+        if not _cdp.has_cdp_profile():
+            print(
+                pal.warn(
+                    i18n.tr(
+                        "尚未初始化本地 CDP 专用登录 Profile；请先运行 `agx login --cdp-login` 完成一次可见窗口登录，之后即可自动无头续期。"
+                    )
+                ),
+                file=sys.stderr,
+            )
+            return 1
+        ok_cdp, ck_cdp, st_cdp = _cdp.refresh_from_cdp(
+            browser_hint=b_hint,
+            authuser=str(args.authuser or ""),
+            palette=pal,
+            quiet=False,
+        )
+        if ok_cdp:
+            _sync_active_pool_slot_if_matching(ck_cdp, st_cdp)
+            return 0
+        print(
+            pal.error(
+                i18n.tr("CDP 无头续期未能获取有效会话；请运行 `agx login --cdp-login` 重新完成一次浏览器登录。")
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
     has_explicit_manual = bool(
         args.file
         or args.from_stdin
@@ -6588,6 +7121,47 @@ def cmd_login(args: argparse.Namespace) -> int:
         or args.wait_new
         or getattr(args, "clipboard", False)
     )
+
+    if not has_explicit_manual and not getattr(args, "chrome", False):
+        if sys.platform == "win32":
+            if _cdp.has_cdp_profile():
+                ok_win_cdp, ck_win, st_win = _cdp.refresh_from_cdp(
+                    browser_hint=b_hint,
+                    authuser=str(args.authuser or ""),
+                    palette=pal,
+                    quiet=False,
+                )
+                if ok_win_cdp:
+                    _sync_active_pool_slot_if_matching(ck_win, st_win)
+                    return 0
+                print(
+                    pal.warn(
+                        i18n.tr(
+                            "现有 CDP Profile 无头续期未命中有效登录态；推荐运行 `agx login --cdp-login` 重新登录，或在下方使用剪贴板导入...\n"
+                        )
+                    ),
+                    flush=True,
+                )
+            else:
+                print(
+                    pal.warn(
+                        i18n.tr(
+                            "Windows 提示: Chromium v127+ 启用了 App-Bound Encryption；推荐运行 `agx login --cdp-login`（完成一次可见窗口登录，后续全程后台无头自动续期），或直接复制浏览器请求从剪贴板导入。"
+                        )
+                    ),
+                    flush=True,
+                )
+        elif str(b_hint).strip().lower() == "cdp" and _cdp.has_cdp_profile():
+            ok_cfg_cdp, ck_cfg, st_cfg = _cdp.refresh_from_cdp(
+                browser_hint="auto",
+                authuser=str(args.authuser or ""),
+                palette=pal,
+                quiet=False,
+            )
+            if ok_cfg_cdp:
+                _sync_active_pool_slot_if_matching(ck_cfg, st_cfg)
+                return 0
+
     want_chrome = bool(getattr(args, "chrome", False)) or (
         not has_explicit_manual and _cc.is_supported_platform()
     )
@@ -6629,11 +7203,13 @@ def cmd_login(args: argparse.Namespace) -> int:
                                 "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                             }
                             save_state(disk)
+                            state = disk
                         print(
                             pal.ok(
                                 f"已绑定本地 {cand['browser']} ({cand['profile_id']}) 自动无感续期：后续遇到 Cookie 轮换过期将后台自动重连。"
                             )
                         )
+                    _sync_active_pool_slot_if_matching(cand["cookie_str"], state)
                     return 0
 
             if getattr(args, "chrome", False):
@@ -6679,6 +7255,8 @@ def cmd_login(args: argparse.Namespace) -> int:
             disk = load_state() or state
             disk["cookie_source"] = {"mode": "manual", "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S")}
             save_state(disk)
+            state = disk
+        _sync_active_pool_slot_if_matching(load_cookie(), state)
     if not state.get("logged_in") and not args.allow_unauth:
         print(
             i18n.tr(
@@ -6691,9 +7269,446 @@ def cmd_login(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_cli_slot(account_arg: str | None) -> Any:
+    """按 CLI `-a/--account` 参数解析目标 `AccountSlot`（未开启账号池且未指定时返回默认根槽位）。"""
+    import account_pool as _ap
+
+    raw_acct = str(account_arg or "").strip()
+    if raw_acct:
+        if _ap.has_pool_accounts():
+            try:
+                return _ap.get_account_slot(raw_acct)
+            except KeyError as exc:
+                raise ValueError(
+                    i18n.tr(f"账号池中未找到槽位 '{raw_acct}'（运行 `agx account list` 查看已注册账号）。")
+                ) from exc
+        if raw_acct == "default":
+            return _ap.load_legacy_root_slot()
+        raise ValueError(
+            i18n.tr(f"当前尚未配置多账号池，无法指定槽位 '{raw_acct}'（运行 `agx account add` 添加多账号）。")
+        )
+
+    if _ap.has_pool_accounts():
+        cfg = _ap.load_pool_config()
+        act = str(cfg.get("active") or "").strip()
+        if act:
+            try:
+                return _ap.get_account_slot(act)
+            except KeyError:
+                pass
+    return _ap.load_legacy_root_slot()
+
+
+def cmd_account(args: argparse.Namespace) -> int:
+    """处理 `agx account` / `agx accounts` 多账号池管理子命令。"""
+    import account_pool as _ap
+    import cdp_cookie as _cdp
+    import chrome_cookie as _cc
+
+    pal = get_palette(args)
+    sub_cmd = str(getattr(args, "account_command", None) or "list").strip().lower()
+    show_sec = bool(getattr(args, "show_secrets", False))
+
+    if sub_cmd == "list":
+        as_json = bool(getattr(args, "json", False))
+        pool_on = _ap.has_pool_accounts()
+        if pool_on:
+            rows = _ap.list_accounts()
+            cfg = _ap.load_pool_config()
+            active_name = str(cfg.get("active") or "")
+        else:
+            legacy = _ap.load_legacy_root_slot()
+            rows = []
+            active_name = ""
+            if legacy.state.get("logged_in") or legacy.cookie_str:
+                avail = [
+                    model_display_name_from_record(m)
+                    for m in (legacy.state.get("available_models") or [])
+                    if isinstance(m, dict) and model_display_name_from_record(m)
+                ]
+                rows.append({
+                    "name": "default",
+                    "active": True,
+                    "enabled": True,
+                    "logged_in": bool(legacy.state.get("logged_in")),
+                    "email": str(legacy.state.get("email") or ""),
+                    "gaia_id": str(legacy.state.get("gaia_id") or ""),
+                    "models_count": len(avail),
+                    "model_titles": avail,
+                    "tier_badge": _ap.account_tier_badge(legacy.state),
+                    "cooldown_remaining_sec": 0.0,
+                    "fail_count": 0,
+                    "last_error_code": "",
+                    "cookie_source_mode": str((legacy.state.get("cookie_source") or {}).get("mode") or "")
+                    if isinstance(legacy.state.get("cookie_source"), dict)
+                    else "",
+                })
+                active_name = "default"
+
+        if as_json:
+            sanitized_rows = []
+            for r in rows:
+                item = dict(r)
+                item["email"] = mask_secret(str(r.get("email") or ""), show_sec)
+                if not show_sec:
+                    item.pop("gaia_id", None)
+                sanitized_rows.append(item)
+            print(
+                json.dumps(
+                    {
+                        "pool_enabled": pool_on,
+                        "active": active_name,
+                        "total": len(sanitized_rows),
+                        "accounts": sanitized_rows,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+
+        title = f"agx 多账号池 ({len(rows)} 个槽位)" if pool_on else "agx 账号状态 (单账号默认模式)"
+        print(pal.header(title))
+        if not rows:
+            print(pal.warn("  当前尚无已登录账号。运行 `agx login` 或 `agx account add` 添加账号。"))
+            return 0
+        for r in rows:
+            mark = pal.accent("✦") if r["active"] else " "
+            tier = pal.model(f"[{r['tier_badge'] or 'Unknown'}]")
+            em = mask_secret(str(r.get("email") or ""), show_sec) or "(未知邮箱)"
+            rem = float(r.get("cooldown_remaining_sec") or 0.0)
+            if not r["enabled"]:
+                health_s = pal.warn("已停用")
+            elif rem > 0:
+                health_s = pal.warn(f"冷却中 {int(round(rem))}s (err={r.get('last_error_code') or '-'})")
+            elif r["logged_in"]:
+                health_s = pal.ok("就绪")
+            else:
+                health_s = pal.warn("未登录")
+            src_m = r.get("cookie_source_mode") or "manual"
+            mdl_s = ", ".join(r.get("model_titles") or []) or "未同步模型"
+            row_name = str(r["name"])
+            print(
+                f"  {mark} {pal.model(f'{row_name:16s}')} {tier:10s} {health_s} | {em} | "
+                f"来源={src_m} | 模型({r['models_count']}): {pal.meta(mdl_s)}"
+            )
+        if not pool_on:
+            print(pal.meta("  提示: 运行 `agx account add` 可无损纳管当前账号并添加第 2 个账号开启 429 自动故障转移。"))
+        return 0
+
+    if sub_cmd == "add":
+        raw_name = str(getattr(args, "name", None) or "").strip()
+        if raw_name:
+            raw_name = _ap.validate_account_name(raw_name)
+
+        # 入池前自动保护原有的首个根登录态不丢失
+        adopted_root = _ap.adopt_root_account_if_needed()
+        if adopted_root:
+            print(pal.ok(f"✓ 已自动保护并纳管原有根登录会话为槽位: {adopted_root}"), flush=True)
+
+        BASE_DIR.mkdir(parents=True, exist_ok=True)
+        ucfg = _load_user_cfg()
+        auth_cfg = ucfg.get("auth") if isinstance(ucfg.get("auth"), dict) else {}
+        b_hint = getattr(args, "browser", None) or str(auth_cfg.get("browser") or "auto")
+        prof_arg = getattr(args, "profile", None)
+
+        with tempfile.TemporaryDirectory(prefix=".acct_add_", dir=str(BASE_DIR)) as tmp_dir_s:
+            tmp_dir = Path(tmp_dir_s)
+            os.chmod(tmp_dir, 0o700)
+            stage_cf = tmp_dir / "cookie.txt"
+            stage_sf = tmp_dir / "session_state.json"
+            target_cdp_dir = (
+                (_ap.get_account_dir(raw_name) / "cdp-profile")
+                if raw_name
+                else (tmp_dir / "cdp-profile")
+            )
+
+            acquired_ok = False
+            acquired_ck = ""
+            acquired_st: dict[str, Any] = {}
+
+            if getattr(args, "cdp_login", False):
+                acquired_ok, acquired_ck, acquired_st = _cdp.interactive_cdp_login(
+                    browser_hint=b_hint,
+                    profile_dir=target_cdp_dir,
+                    cookie_file=stage_cf,
+                    state_file=stage_sf,
+                    authuser=str(getattr(args, "authuser", None) or ""),
+                    palette=pal,
+                    quiet=False,
+                    timeout=max(60, int(getattr(args, "wait_seconds", 300) or 300)),
+                )
+            elif getattr(args, "cdp", False):
+                acquired_ok, acquired_ck, acquired_st = _cdp.refresh_from_cdp(
+                    browser_hint=b_hint,
+                    profile_dir=target_cdp_dir,
+                    cookie_file=stage_cf,
+                    state_file=stage_sf,
+                    authuser=str(getattr(args, "authuser", None) or ""),
+                    palette=pal,
+                    quiet=False,
+                )
+            elif (
+                getattr(args, "cookie_file", None)
+                or getattr(args, "from_stdin", False)
+                or getattr(args, "clipboard", False)
+            ):
+                if getattr(args, "cookie_file", None):
+                    cf_in = Path(args.cookie_file).expanduser()
+                    if not cf_in.is_file():
+                        print(pal.error(f"未找到指定的 Cookie 文件: {cf_in}"), file=sys.stderr)
+                        return 1
+                    raw_cookie_in: str | None = cf_in.read_text(encoding="utf-8")
+                elif getattr(args, "from_stdin", False):
+                    raw_cookie_in = sys.stdin.read()
+                else:
+                    if sys.stdin.isatty() and _has_system_clipboard() and not getattr(args, "no_wait", False):
+                        raw_cookie_in = _wait_for_clipboard_cookie(
+                            int(getattr(args, "wait_seconds", 180) or 180),
+                            require_new=False,
+                        )
+                    else:
+                        raw_cookie_in = read_macos_clipboard()
+                parsed_ck = parse_cookie_input(raw_cookie_in or "")
+                if not parsed_ck:
+                    print(pal.error(diagnose_cookie_failure(raw_cookie_in or "")), file=sys.stderr)
+                    return 1
+                write_secret_file(stage_cf, parsed_ck + "\n")
+                det_au = getattr(args, "authuser", None) or extract_authuser_from_raw(raw_cookie_in or "")
+                synced_st = perform_sync(
+                    cookie_file=stage_cf,
+                    state_file=stage_sf,
+                    write_env=False,
+                    allow_unauth=False,
+                    show_secrets=show_sec,
+                    authuser_override=det_au,
+                    palette=pal,
+                    quiet=False,
+                )
+                if synced_st.get("logged_in"):
+                    synced_st["cookie_source"] = {
+                        "mode": "manual",
+                        "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                    acquired_ok = True
+                    acquired_ck = parsed_ck
+                    acquired_st = synced_st
+            else:
+                if _cc.is_supported_platform():
+                    acquired_ok, acquired_ck, acquired_st = _cc.bootstrap_chrome_login(
+                        browser=b_hint if b_hint != "cdp" else "auto",
+                        profile=prof_arg,
+                        authuser=getattr(args, "authuser", None),
+                        palette=pal,
+                        quiet=False,
+                        cookie_file=stage_cf,
+                        state_file=stage_sf,
+                    )
+                elif sys.platform == "win32" and _cdp.has_cdp_profile(target_cdp_dir):
+                    acquired_ok, acquired_ck, acquired_st = _cdp.refresh_from_cdp(
+                        browser_hint=b_hint,
+                        profile_dir=target_cdp_dir,
+                        cookie_file=stage_cf,
+                        state_file=stage_sf,
+                        authuser=str(getattr(args, "authuser", None) or ""),
+                        palette=pal,
+                        quiet=False,
+                    )
+                else:
+                    print(
+                        pal.warn(
+                            i18n.tr(
+                                "请指定登录来源，例如 `agx account add --cdp-login`（打开独立浏览器窗口登录）或 `agx account add --clipboard` / `--cookie-file <路径>`。"
+                            )
+                        ),
+                        file=sys.stderr,
+                    )
+                    return 1
+
+            if not acquired_ok or not acquired_ck or not acquired_st.get("logged_in"):
+                print(pal.error("未能获取有效的已登录 Google 会话，已放弃入池。"), file=sys.stderr)
+                return 1
+
+            final_name = raw_name or _ap.derive_account_name_from_state(acquired_st, fallback="account-1")
+            final_acct_dir = _ap.get_account_dir(final_name)
+            final_cdp_dir = final_acct_dir / "cdp-profile"
+            if not raw_name and target_cdp_dir.exists() and target_cdp_dir.resolve() != final_cdp_dir.resolve():
+                final_acct_dir.mkdir(parents=True, exist_ok=True)
+                os.chmod(final_acct_dir, 0o700)
+                if final_cdp_dir.exists():
+                    shutil.rmtree(final_cdp_dir)
+                shutil.move(str(target_cdp_dir), str(final_cdp_dir))
+                if isinstance(acquired_st.get("cookie_source"), dict) and acquired_st["cookie_source"].get("mode") == "cdp":
+                    acquired_st["cookie_source"] = dict(acquired_st["cookie_source"])
+                    acquired_st["cookie_source"]["profile_dir"] = str(final_cdp_dir)
+
+            slot = _ap.upsert_account_slot(
+                final_name,
+                acquired_ck,
+                acquired_st,
+                make_active=bool(getattr(args, "use", False)),
+                enabled=True,
+            )
+            badge = _ap.account_tier_badge(slot.state)
+            mdl_cnt = len(slot.state.get("available_models") or [])
+            act_note = " (已设为当前默认活跃账号)" if slot.is_active else ""
+            print(
+                pal.ok(
+                    f"✓ 账号槽位 `{slot.name}` [{badge}, {mdl_cnt} 个模型] 已成功入池{act_note}。"
+                )
+            )
+            return 0
+
+    if sub_cmd == "use":
+        slot = _ap.set_active_account(args.name)
+        badge = _ap.account_tier_badge(slot.state)
+        print(pal.ok(f"✓ 已切换默认活跃账号为 `{slot.name}` [{badge}]（已同步至根会话配置）。"))
+        return 0
+
+    if sub_cmd in ("remove", "rm", "delete"):
+        info = _ap.remove_account(args.name)
+        promo = f"，已自动切换活跃账号为 `{info['active']}`" if info["was_active"] and info["active"] else ""
+        print(pal.ok(f"✓ 已移除账号槽位 `{info['removed']}`（剩余 {info['remaining']} 个槽位{promo}）。"))
+        return 0
+
+    if sub_cmd == "enable":
+        _ap.set_account_enabled(args.name, True)
+        print(pal.ok(f"✓ 已启用账号槽位 `{args.name}`。"))
+        return 0
+
+    if sub_cmd == "disable":
+        _ap.set_account_enabled(args.name, False)
+        print(pal.ok(f"✓ 已停用账号槽位 `{args.name}`。"))
+        return 0
+
+    if sub_cmd == "clear-cooldown":
+        if getattr(args, "all", False):
+            cnt = _ap.clear_all_account_cooldowns()
+            print(pal.ok(f"✓ 已清除账号池全部冷却状态（重置 {cnt} 个槽位）。"))
+            return 0
+        target_name = str(getattr(args, "name", None) or "").strip()
+        if not target_name:
+            cfg = _ap.load_pool_config()
+            target_name = str(cfg.get("active") or "").strip()
+        if not target_name:
+            print(pal.warn("请指定账号名称或传入 `--all`。"), file=sys.stderr)
+            return 1
+        _ap.clear_account_cooldown(target_name)
+        print(pal.ok(f"✓ 已清除账号槽位 `{target_name}` 的冷却状态。"))
+        return 0
+
+    if sub_cmd == "refresh":
+        slots_to_refresh = []
+        if getattr(args, "all", False):
+            if _ap.has_pool_accounts():
+                cfg = _ap.load_pool_config()
+                slots_to_refresh = [_ap.get_account_slot(a["name"]) for a in (cfg.get("accounts") or [])]
+            else:
+                slots_to_refresh = [_ap.load_legacy_root_slot()]
+        elif getattr(args, "name", None):
+            slots_to_refresh = [_ap.get_account_slot(args.name)]
+        else:
+            slots_to_refresh = [_resolve_cli_slot(None)]
+
+        ok_count = 0
+        for slot in slots_to_refresh:
+            src = slot.state.get("cookie_source") if isinstance(slot.state.get("cookie_source"), dict) else {}
+            mode = str(src.get("mode") or "").strip().lower()
+            exp_em = str(slot.state.get("email") or "").strip()
+            ref_ok = False
+            new_ck = slot.cookie_str
+            new_st: dict[str, Any] = {}
+
+            if mode == "cdp" or _cdp.has_cdp_profile(slot.cdp_profile_dir):
+                ref_ok, ck_out, st_out = _cdp.refresh_from_cdp(
+                    browser_hint=str(src.get("browser") or ""),
+                    profile_dir=slot.cdp_profile_dir,
+                    cookie_file=slot.cookie_file,
+                    state_file=slot.state_file,
+                    expected_email=exp_em,
+                    authuser=str(slot.state.get("authuser") or ""),
+                    palette=pal,
+                    quiet=False,
+                )
+                if ref_ok:
+                    new_ck, new_st = ck_out, st_out
+
+            if not ref_ok and mode == "chrome" and _cc.is_supported_platform():
+                ref_ok, ck_out, st_out = _cc.bootstrap_chrome_login(
+                    browser=str(src.get("browser") or ""),
+                    profile=str(src.get("profile_id") or "") or None,
+                    authuser=str(slot.state.get("authuser") or "") or None,
+                    palette=pal,
+                    quiet=False,
+                    cookie_file=slot.cookie_file,
+                    state_file=slot.state_file,
+                    expected_email=exp_em,
+                )
+                if ref_ok:
+                    new_ck, new_st = ck_out, st_out
+
+            if not ref_ok and slot.cookie_str:
+                try:
+                    synced_st = perform_sync(
+                        cookie_file=slot.cookie_file,
+                        state_file=slot.state_file,
+                        write_env=slot.is_legacy_root or slot.is_active,
+                        allow_unauth=False,
+                        show_secrets=show_sec,
+                        palette=pal,
+                        quiet=False,
+                    )
+                    if synced_st.get("logged_in"):
+                        ref_ok = True
+                        new_st = synced_st
+                except Exception as exc:  # noqa: BLE001
+                    print(pal.warn(f"  槽位 `{slot.name}` 同步失败: {exc}"), file=sys.stderr)
+
+            if ref_ok and new_st.get("logged_in"):
+                if not slot.is_legacy_root:
+                    _ap.save_slot_runtime_state(slot, new_st, cookie_str=new_ck, persist_conversation=True)
+                    _ap.clear_account_cooldown(slot.name)
+                    if slot.is_active:
+                        _ap.sync_active_slot_to_root(slot.name)
+                ok_count += 1
+                print(pal.ok(f"✓ 槽位 `{slot.name}` 刷新就绪并已清零冷却。"))
+            else:
+                print(pal.error(f"✗ 槽位 `{slot.name}` 未能完成有效登录续期。"), file=sys.stderr)
+
+        return 0 if ok_count == len(slots_to_refresh) else 1
+
+    print(pal.error(f"未知 account 子命令: {sub_cmd}"), file=sys.stderr)
+    return 1
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     """处理 sync 子命令。"""
+    import account_pool as _ap
+
     pal = get_palette(args)
+    acct_arg = getattr(args, "account", None)
+    if acct_arg:
+        slot = _resolve_cli_slot(acct_arg)
+        cookie_path = Path(args.cookie_file).expanduser() if args.cookie_file else slot.cookie_file
+        state = perform_sync(
+            cookie_file=cookie_path,
+            state_file=slot.state_file,
+            write_env=slot.is_legacy_root or slot.is_active,
+            allow_unauth=args.allow_unauth,
+            show_secrets=args.show_secrets,
+            authuser_override=args.authuser,
+            palette=pal,
+        )
+        if state.get("logged_in") and not slot.is_legacy_root:
+            _ap.save_slot_runtime_state(
+                slot,
+                state,
+                cookie_str=load_cookie(cookie_path),
+                persist_conversation=True,
+            )
+            _ap.clear_account_cooldown(slot.name)
+        return 0 if state.get("logged_in") or args.allow_unauth else 1
+
     cookie_path = Path(args.cookie_file).expanduser() if args.cookie_file else None
     state = perform_sync(
         cookie_file=cookie_path,
@@ -6702,6 +7717,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
         authuser_override=args.authuser,
         palette=pal,
     )
+    if state.get("logged_in") and not cookie_path:
+        _sync_active_pool_slot_if_matching(load_cookie(), state)
     if not state.get("logged_in") and not args.allow_unauth:
         return 1
     return 0
@@ -6717,24 +7734,45 @@ def _resolve_default_model_label(defaults: dict[str, str], state: dict[str, Any]
 
 def cmd_status(args: argparse.Namespace) -> int:
     """查看本地缓存的登录状态、Cookie 健康度、默认配置与最近会话（默认零网络开销）。"""
+    import account_pool as _ap
+
     pal = get_palette(args)
+    acct_arg = getattr(args, "account", None)
+    slot = _resolve_cli_slot(acct_arg)
     if args.verify:
         state = perform_sync(
+            cookie_file=None if slot.is_legacy_root else slot.cookie_file,
+            state_file=slot.state_file,
+            write_env=slot.is_legacy_root or slot.is_active,
             allow_unauth=args.allow_unauth,
             show_secrets=args.show_secrets,
             palette=pal,
         )
+        if state.get("logged_in") and not slot.is_legacy_root:
+            _ap.save_slot_runtime_state(slot, state, cookie_str=slot.cookie_str, persist_conversation=True)
+            _ap.clear_account_cooldown(slot.name)
         return 0 if state.get("logged_in") or args.allow_unauth else 1
 
-    state = load_state()
-    cookie_str = load_cookie()
+    state = load_state() if slot.is_legacy_root else slot.state
+    cookie_str = load_cookie() if slot.is_legacy_root else slot.cookie_str
+    target_cookie_file = COOKIE_FILE if slot.is_legacy_root else slot.cookie_file
     cookies = cookie_to_dict(cookie_str)
     health = check_cookie_health(cookies)
     defaults = get_effective_defaults(state)
     default_model_label = _resolve_default_model_label(defaults, state)
 
     print(pal.header("agx 本地状态"))
-    print(i18n.tr(f"Cookie 文件: {COOKIE_FILE} ({pal.ok('存在') if COOKIE_FILE.exists() else pal.warn('不存在')})"))
+    if _ap.has_pool_accounts():
+        rows = _ap.list_accounts()
+        cfg_p = _ap.load_pool_config()
+        ready_n = sum(1 for r in rows if r["enabled"] and r["logged_in"] and r["cooldown_remaining_sec"] <= 0)
+        print(
+            i18n.tr(
+                f"多账号池: 当前查看={pal.model(slot.name)} ({_ap.account_tier_badge(state)}) | "
+                f"默认活跃={cfg_p.get('active') or '-'} | 就绪={ready_n}/{len(rows)}"
+            )
+        )
+    print(i18n.tr(f"Cookie 文件: {target_cookie_file} ({pal.ok('存在') if target_cookie_file.exists() else pal.warn('不存在')})"))
     print(
         i18n.tr(
             f"Cookie 状态: 共 {health['total_keys']} 个键 | "
@@ -6790,11 +7828,23 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_models(args: argparse.Namespace) -> int:
     """查看实时账号可用模型（如 4 Carbon / 4 Neon / 4 Hydrogen）、默认配置与全部参数表。"""
+    import account_pool as _ap
+
     pal = get_palette(args)
-    cookie_str = load_cookie()
-    state = load_state()
+    acct_arg = getattr(args, "account", None)
+    slot = _resolve_cli_slot(acct_arg)
+    cookie_str = load_cookie() if slot.is_legacy_root else slot.cookie_str
+    state = load_state() if slot.is_legacy_root else dict(slot.state)
     if not state.get("synced_at"):
-        state = perform_sync(allow_unauth=args.allow_unauth, palette=pal)
+        state = perform_sync(
+            cookie_file=None if slot.is_legacy_root else slot.cookie_file,
+            state_file=slot.state_file,
+            write_env=slot.is_legacy_root or slot.is_active,
+            allow_unauth=args.allow_unauth,
+            palette=pal,
+        )
+        if not slot.is_legacy_root and state.get("logged_in"):
+            _ap.save_slot_runtime_state(slot, state, cookie_str=cookie_str, persist_conversation=True)
         print("")
     elif args.refresh or not state.get("available_models"):
         models = fetch_available_models(
@@ -6806,7 +7856,16 @@ def cmd_models(args: argparse.Namespace) -> int:
         )
         if models:
             state["available_models"] = models
-            save_state(state)
+            if slot.is_legacy_root:
+                save_state(state)
+            else:
+                _ap.save_slot_runtime_state(slot, state, cookie_str=cookie_str, persist_conversation=True)
+
+    if not acct_arg and _ap.has_pool_accounts():
+        merged_pool_models = _ap.merge_pool_available_models()
+        if merged_pool_models:
+            state = dict(state)
+            state["available_models"] = merged_pool_models
 
     defaults = get_effective_defaults(state)
     models = state.get("available_models", [])
@@ -6997,9 +8056,62 @@ def cmd_chat(args: argparse.Namespace) -> int:
         print(i18n.tr("提示词不能为空。"), file=sys.stderr)
         return 1
 
-    cookie_str = load_cookie()
-    state = load_state()
-    if (not cookie_str or not state.get("logged_in")) and not args.allow_unauth and sys.stdin.isatty():
+    import account_pool as _ap
+
+    pref_acct = str(getattr(args, "account", None) or "").strip()
+    use_pool = _ap.has_pool_accounts() or bool(pref_acct)
+    pool_candidates: list[Any] = []
+    active_slot: Any = None
+
+    if use_pool:
+        base_defaults = get_effective_defaults(load_state())
+        req_model = str(getattr(args, "model", None) or base_defaults["model"]).strip()
+        req_mode_id = str(
+            getattr(args, "mode_id", None)
+            or ("" if getattr(args, "model", None) is not None else base_defaults["mode_id"])
+        ).strip()
+        pool_candidates = _ap.select_candidate_slots(
+            requested_model=req_model,
+            mode_id=req_mode_id,
+            preferred_account=pref_acct,
+        )
+        if not pool_candidates:
+            err_msg = _describe_pool_selection_error(req_model, req_mode_id, pref_acct)
+            if is_structured_out:
+                err_payload: dict[str, Any] = {
+                    "ok": False,
+                    "http_status": "400",
+                    "channel": "http",
+                    "elapsed": 0.0,
+                    "telemetry": {},
+                    "model": req_model,
+                    "conversation_id": "",
+                    "request_id": "",
+                    "response_id": "",
+                    "text": "",
+                    "display_text": "",
+                    "thoughts": [],
+                    "status_updates": [],
+                    "code_blocks": [],
+                    "rendered_svgs": [],
+                    "interactive_prompts": [],
+                    "errors": [{"code": 400, "message": err_msg}],
+                    "timed_out": False,
+                }
+                if output_fmt == "ndjson":
+                    err_payload["event"] = "final"
+                print(json.dumps(err_payload, ensure_ascii=False, indent=None if output_fmt == "ndjson" else 2), flush=True)
+            else:
+                print(pal.error(err_msg), file=sys.stderr)
+            return 1
+        active_slot = pool_candidates[0]
+        cookie_str = active_slot.cookie_str
+        state = _decorate_slot_state(active_slot)
+    else:
+        cookie_str = load_cookie()
+        state = load_state()
+
+    if (not cookie_str or not state.get("logged_in")) and not args.allow_unauth and sys.stdin.isatty() and not use_pool:
         try:
             import chrome_cookie as _cc
 
@@ -7010,7 +8122,19 @@ def cmd_chat(args: argparse.Namespace) -> int:
             pass
 
     if args.auto_sync or not state.get("synced_at"):
-        state = perform_sync(allow_unauth=args.allow_unauth, palette=pal, quiet=is_structured_out)
+        if active_slot is not None and not active_slot.is_legacy_root:
+            synced = perform_sync(
+                cookie_file=active_slot.cookie_file,
+                state_file=active_slot.state_file,
+                write_env=active_slot.is_active,
+                allow_unauth=args.allow_unauth,
+                palette=pal,
+                quiet=is_structured_out,
+            )
+            _ap.save_slot_runtime_state(active_slot, synced, cookie_str=cookie_str, persist_conversation=True)
+            state = _decorate_slot_state(active_slot, synced)
+        else:
+            state = perform_sync(allow_unauth=args.allow_unauth, palette=pal, quiet=is_structured_out)
         if not is_structured_out:
             print("")
 
@@ -7077,16 +8201,36 @@ def cmd_chat(args: argparse.Namespace) -> int:
         return 1
 
     attachments: list[dict[str, Any]] = []
-    if media_files:
-        try:
-            attachments = upload_media_attachments(media_files, state, cookie_str)
-            cookie_str = load_cookie() or cookie_str
-            if not is_structured_out:
+    if media_files and not is_structured_out:
+        while True:
+            try:
+                attachments = upload_media_attachments(media_files, state, cookie_str)
+                cookie_str = str(state.get("_refreshed_cookie") or cookie_str)
                 names = ", ".join(f"{x['ref']} ({x['bytes']}B)" for x in media_files)
                 print(pal.meta(f"已上传媒体附件: {names}"), flush=True)
-        except Exception as exc:  # noqa: BLE001
-            print(pal.error(f"上传媒体附件失败: {exc}"), file=sys.stderr)
-            return 1
+                break
+            except ScottyUploadError as exc:
+                can_fo, reason = _ap.classify_failover_error(scotty_status=exc.status_code)
+                if use_pool and can_fo and active_slot is not None:
+                    _ap.record_account_failure(active_slot.name, reason)
+                    if len(pool_candidates) > 1:
+                        prev_name = active_slot.name
+                        pool_candidates = pool_candidates[1:]
+                        active_slot = pool_candidates[0]
+                        state = _decorate_slot_state(active_slot)
+                        cookie_str = active_slot.cookie_str
+                        print(
+                            pal.warn(
+                                f"[账号池故障转移] 槽位 `{prev_name}` 上传媒体遇到 HTTP {reason}，正在切换至 `{active_slot.name}` 重传..."
+                            ),
+                            flush=True,
+                        )
+                        continue
+                print(pal.error(f"上传媒体附件失败: {exc}"), file=sys.stderr)
+                return 1
+            except Exception as exc:  # noqa: BLE001
+                print(pal.error(f"上传媒体附件失败: {exc}"), file=sys.stderr)
+                return 1
 
     defaults = get_effective_defaults(state)
     transport = args.mode if args.mode is not None else defaults["mode"]
@@ -7126,26 +8270,37 @@ def cmd_chat(args: argparse.Namespace) -> int:
                 parent_req_arg = parent_req_arg or str(last.get("parentRequestId") or "")
                 parent_resp_arg = parent_resp_arg or str(last.get("parentResponseId") or "")
 
-        res = stream_gemini_turn(
-            prompt,
-            state,
-            cookie_str,
-            model=getattr(args, "model", None),
-            mode_id=getattr(args, "mode_id", None),
-            effort=getattr(args, "effort", None),
-            transport=transport,
-            feature_mode=getattr(args, "feature_mode", None),
-            routing_variant_id=getattr(args, "routing_variant_id", None),
-            conversation_id=conv_id_arg,
-            parent_request_id=parent_req_arg,
-            parent_response_id=parent_resp_arg,
-            dm=bool(getattr(args, "dm", False)),
-            timeout=int(getattr(args, "timeout", None) or _get_effective_stream_timeout()),
-            allow_unauth=bool(getattr(args, "allow_unauth", False)),
-            persist_conversation=True,
-            attachments=attachments or None,
-            on_frame=_ndjson_frame if output_fmt == "ndjson" else None,
-        )
+        try:
+            res = stream_gemini_turn_pooled(
+                prompt,
+                state,
+                cookie_str,
+                preferred_account=pref_acct,
+                media_items=media_files or None,
+                attachments=attachments or None,
+                model=getattr(args, "model", None),
+                mode_id=getattr(args, "mode_id", None),
+                effort=getattr(args, "effort", None),
+                transport=transport,
+                feature_mode=getattr(args, "feature_mode", None),
+                routing_variant_id=getattr(args, "routing_variant_id", None),
+                conversation_id=conv_id_arg,
+                parent_request_id=parent_req_arg,
+                parent_response_id=parent_resp_arg,
+                dm=bool(getattr(args, "dm", False)),
+                timeout=int(getattr(args, "timeout", None) or _get_effective_stream_timeout()),
+                allow_unauth=bool(getattr(args, "allow_unauth", False)),
+                persist_conversation=True,
+                on_frame=_ndjson_frame if output_fmt == "ndjson" else None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            res = {
+                "ok": False,
+                "http_status": "502",
+                "summary": {"errors": [{"code": 502, "message": str(exc)}], "text": "", "thoughts": []},
+                "elapsed": 0.0,
+                "timed_out": False,
+            }
         summary = res.get("summary") or {}
         raw_ans = str(summary.get("text") or "")
         disp_ans = str(summary.get("display_text") if summary.get("display_text") is not None else raw_ans)
@@ -7182,32 +8337,113 @@ def cmd_chat(args: argparse.Namespace) -> int:
     cur_prompt = prompt
     cur_attachments: list[dict[str, Any]] | None = attachments or None
     chrome_turn_retried = False
+    did_pool_failover = False
     while True:
+        eff_persist = not did_pool_failover
         result_out: dict[str, Any] = {}
         if transport == "http":
-            rc = chat_http_mode(cur_prompt, args, state, cookie_str, result_out=result_out, attachments=cur_attachments)
+            rc = chat_http_mode(
+                cur_prompt,
+                args,
+                state,
+                cookie_str,
+                result_out=result_out,
+                attachments=cur_attachments,
+                persist_conversation=eff_persist,
+            )
         else:
-            rc = chat_webchannel_mode(cur_prompt, args, state, cookie_str, result_out=result_out, attachments=cur_attachments)
+            rc = chat_webchannel_mode(
+                cur_prompt,
+                args,
+                state,
+                cookie_str,
+                result_out=result_out,
+                attachments=cur_attachments,
+                persist_conversation=eff_persist,
+            )
         summary = result_out.get("summary") if isinstance(result_out, dict) else None
         if (
             rc != 0
             and not chrome_turn_retried
             and not args.allow_unauth
             and isinstance(summary, dict)
-            and _has_auth_expiry_error(summary, "")
+            and _has_auth_expiry_error(summary, str(result_out.get("http_status") or ""))
         ):
             try:
-                import chrome_cookie as _cc
-
-                ref_ok, new_ck, new_st = _cc.try_auto_refresh_from_chrome(state)
+                slot_cf = Path(str(state["_cookie_file"])).expanduser() if state.get("_cookie_file") else None
+                slot_sf = Path(str(state["_state_file"])).expanduser() if state.get("_state_file") else None
+                slot_prof = (
+                    Path(str(state["_account_dir"])).expanduser() / "cdp-profile"
+                    if state.get("_account_dir")
+                    else None
+                )
+                ref_ok, new_ck, new_st = _try_auto_refresh_session(
+                    state,
+                    cookie_file=slot_cf,
+                    state_file=slot_sf,
+                    profile_dir=slot_prof,
+                    expected_email=str(state.get("email") or "").strip(),
+                )
                 if ref_ok and new_ck:
                     chrome_turn_retried = True
                     cookie_str = new_ck
                     state.update(new_st)
-                    print(pal.ok("[自动续期] 已从本机 Chrome 刷新最新会话 Cookie，正在自动重试..."), flush=True)
+                    state["_refreshed_cookie"] = new_ck
+                    print(pal.ok("[自动续期] 已刷新最新会话 Cookie，正在自动重试..."), flush=True)
                     continue
             except Exception:  # noqa: BLE001
                 pass
+
+        if rc != 0 and use_pool and active_slot is not None:
+            emitted_any = bool(str(result_out.get("emitted_text") or "").strip()) or bool(
+                isinstance(summary, dict) and str(summary.get("text") or "").strip()
+            )
+            can_fo, reason = _ap.classify_failover_error(
+                result={
+                    "ok": False,
+                    "http_status": str(result_out.get("http_status") or ""),
+                    "summary": summary if isinstance(summary, dict) else {},
+                    "timed_out": bool(result_out.get("timed_out")),
+                }
+            )
+            if can_fo:
+                _ap.record_account_failure(active_slot.name, reason)
+                if not emitted_any and len(pool_candidates) > 1:
+                    prev_name = active_slot.name
+                    pool_candidates = pool_candidates[1:]
+                    active_slot = pool_candidates[0]
+                    state = _decorate_slot_state(active_slot)
+                    cookie_str = active_slot.cookie_str
+                    chrome_turn_retried = False
+                    did_pool_failover = True
+                    args.cont = False
+                    args.conversation_id = None
+                    args.parent_request_id = None
+                    args.parent_response_id = None
+                    print(
+                        pal.warn(
+                            f"[账号池故障转移] 槽位 `{prev_name}` 遇到错误 {reason}，正在切换至 `{active_slot.name}` 重试..."
+                        ),
+                        flush=True,
+                    )
+                    if media_files and cur_attachments is not None:
+                        try:
+                            cur_attachments = upload_media_attachments(media_files, state, cookie_str)
+                            cookie_str = str(state.get("_refreshed_cookie") or cookie_str)
+                        except Exception as exc:  # noqa: BLE001
+                            print(pal.error(f"备用槽位重传媒体附件失败: {exc}"), file=sys.stderr)
+                            return 1
+                    continue
+
+        if rc == 0 and use_pool and active_slot is not None and not active_slot.is_legacy_root:
+            _ap.record_account_success(active_slot.name)
+            _ap.save_slot_runtime_state(
+                active_slot,
+                state,
+                cookie_str=str(state.get("_refreshed_cookie") or "") or None,
+                persist_conversation=eff_persist,
+            )
+
         if rc != 0 or not isinstance(summary, dict) or not sys.stdin.isatty() or getattr(args, "raw", False):
             return rc
         prompts = summary.get("interactive_prompts") or []
@@ -7344,6 +8580,7 @@ REPL_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/pick", "打开或按编号选择最近一轮的交互选项/确认卡片"),
     ("/save", "将当前模型与 effort 保存为全局默认"),
     ("/models", "列出当前账号实时可用模型"),
+    ("/account", "查看或切换当前交互绑定的账号池槽位（/account [list|auto|名称]）"),
     ("/status", "查看当前交互状态与会话信息"),
     ("/history", "查看本轮交互提问历史"),
     ("/list", "从服务端拉取近期 Agent 会话列表"),
@@ -7356,6 +8593,8 @@ REPL_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
 )
 KNOWN_SUBCOMMANDS = frozenset({
     "login",
+    "account",
+    "accounts",
     "set-cookie",
     "sync",
     "status",
@@ -7473,6 +8712,7 @@ class ReplSession:
 
         self.turns: list[dict[str, Any]] = []
         self.last_answer_text: str = ""
+        self.bound_account: str = str(getattr(args, "account", None) or "").strip()
 
     def _attach_conversation_target(self, target: str, *, print_history: bool = True) -> bool:
         """解析任意会话 ID / URL / 分享短链，加载末轮父坐标并可选回放最近历史与交互卡片。"""
@@ -7909,6 +9149,41 @@ class ReplSession:
             )
             return True
 
+        if cmd_l in ("/account", "/accounts"):
+            import account_pool as _ap
+
+            if not arg or arg.lower() == "list":
+                cmd_account(argparse.Namespace(account_command="list", json=False, show_secrets=False, color=self.color_mode))
+                bind_lbl = self.bound_account or ("自动池路由" if _ap.has_pool_accounts() else "default")
+                print(pal.meta(f"  当前会话账号绑定: {bind_lbl}\n"))
+                return True
+            if arg.lower() in ("auto", "pool"):
+                self.bound_account = ""
+                slot = _resolve_cli_slot(None)
+                self.state = _decorate_slot_state(slot)
+                self.cookie_str = slot.cookie_str
+                self.conv_id = ""
+                self.parent_req_id = ""
+                self.parent_resp_id = ""
+                print(pal.ok("✓ 已切换为多账号池自动路由模式（遇 429 自动故障转移，已开启新会话）。\n"))
+                return True
+            try:
+                slot = _resolve_cli_slot(arg)
+                self.bound_account = "" if slot.is_legacy_root else slot.name
+                self.state = _decorate_slot_state(slot)
+                self.cookie_str = slot.cookie_str
+                self.conv_id = ""
+                self.parent_req_id = ""
+                self.parent_resp_id = ""
+                self.mode_id = ""
+                if not _ap.account_supports_model(self.state, self.model, ""):
+                    self.model = get_effective_defaults(self.state)["model"]
+                badge = _ap.account_tier_badge(self.state)
+                print(pal.ok(f"✓ 当前交互会话已绑定账号槽位 `{slot.name}` [{badge}]（已开启新会话）。\n"))
+            except Exception as exc:  # noqa: BLE001
+                print(pal.error(f"{exc}\n"))
+            return True
+
         if cmd_l == "/models":
             cmd_models(argparse.Namespace(refresh=False, allow_unauth=self.allow_unauth, color=self.color_mode))
             print("")
@@ -8286,10 +9561,19 @@ def cmd_repl(args: argparse.Namespace) -> int:
 
 def _cmd_classic_repl(args: argparse.Namespace) -> int:
     """经典行式滚动连续交互终端（用于 --classic 或非 TTY 管道场景）。"""
+    import account_pool as _ap
+
     pal = get_palette(args)
-    cookie_str = load_cookie()
-    state = load_state()
-    if (not cookie_str or not state.get("logged_in")) and not getattr(args, "allow_unauth", False) and sys.stdin.isatty():
+    acct_arg = getattr(args, "account", None)
+    slot = _resolve_cli_slot(acct_arg)
+    cookie_str = load_cookie() if slot.is_legacy_root else slot.cookie_str
+    state = load_state() if slot.is_legacy_root else _decorate_slot_state(slot)
+    if (
+        (not cookie_str or not state.get("logged_in"))
+        and not getattr(args, "allow_unauth", False)
+        and sys.stdin.isatty()
+        and slot.is_legacy_root
+    ):
         try:
             import chrome_cookie as _cc
 
@@ -8302,7 +9586,18 @@ def _cmd_classic_repl(args: argparse.Namespace) -> int:
 
     if getattr(args, "auto_sync", False) or not state.get("synced_at"):
         if cookie_str or getattr(args, "allow_unauth", False):
-            state = perform_sync(allow_unauth=bool(getattr(args, "allow_unauth", False)), palette=pal)
+            synced = perform_sync(
+                cookie_file=None if slot.is_legacy_root else slot.cookie_file,
+                state_file=slot.state_file,
+                write_env=slot.is_legacy_root or slot.is_active,
+                allow_unauth=bool(getattr(args, "allow_unauth", False)),
+                palette=pal,
+            )
+            if not slot.is_legacy_root and synced.get("logged_in"):
+                _ap.save_slot_runtime_state(slot, synced, cookie_str=cookie_str, persist_conversation=True)
+                state = _decorate_slot_state(slot, synced)
+            else:
+                state = synced
             print("")
 
     if not state.get("logged_in") and not getattr(args, "allow_unauth", False):
@@ -8473,6 +9768,12 @@ def _add_chat_runtime_options(subparser: argparse.ArgumentParser) -> None:
         default="auto",
         help="输出排版模式: auto(默认普通回复清洗符号, 真 Markdown 文档原样保留) / plain / raw",
     )
+    subparser.add_argument(
+        "-a",
+        "--account",
+        default=None,
+        help="指定多账号池槽位名（默认自动按模型能力选路并在遇 429 时无感故障转移）",
+    )
     _add_color_option(subparser)
     subparser.add_argument("--allow-unauth", action="store_true", help="允许无登录态时发包探活")
     subparser.add_argument("--auto-sync", action="store_true", help="发包前先重新同步页面参数")
@@ -8498,10 +9799,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=False)
 
-    p_login = sub.add_parser("login", help="自动扫描本机 Chrome 登录态直连（含过期自动续期），或从剪贴板/文件导入 Cookie")
+    p_login = sub.add_parser("login", help="自动扫描本机 Chrome 登录态直连、CDP 无头续期，或从剪贴板/文件导入 Cookie")
     p_login.add_argument("cookie_text", nargs="?", help="可选：直接粘贴的 Cookie 或 cURL 文本")
     p_login.add_argument("--chrome", action="store_true", help="强制从本机 Chrome/Chromium 浏览器自动提取登录态（macOS/Linux 默认优先）")
-    p_login.add_argument("--browser", choices=("auto", "chrome", "canary", "chromium", "brave", "edge", "arc"), default=None, help="指定要扫描的 Chromium 内核浏览器（默认 auto 自动跨浏览器探测，可通过 `agx config set auth.browser` 固定）")
+    p_login.add_argument("--cdp", action="store_true", help="使用专用 CDP Profile 后台无头刷新 Google 登录态")
+    p_login.add_argument("--cdp-login", action="store_true", help="启动可见专用 Profile 浏览器窗口完成首次 Google 登录并自动绑定后台无头续期")
+    p_login.add_argument("--browser", choices=("auto", "chrome", "canary", "chromium", "brave", "edge", "arc", "browseros", "cdp"), default=None, help="指定要扫描或启动的 Chromium 内核浏览器（默认 auto 自动跨浏览器探测，可通过 `agx config set auth.browser` 固定）")
     p_login.add_argument("--profile", default=None, help="指定浏览器 Profile 名称或邮箱（如 'Default' 或 'Profile 1'，默认自动优选已登录 Profile）")
     p_login.add_argument("--list-profiles", action="store_true", help="只读列出本机检测到的浏览器 Profile 列表")
     p_login.add_argument("--no-auto-refresh", action="store_true", help="禁用后续遇到 1061 过期时从本地 Chrome 后台自动续期")
@@ -8528,7 +9831,73 @@ def build_parser() -> argparse.ArgumentParser:
     _add_color_option(p_set)
     p_set.set_defaults(func=cmd_set_cookie)
 
+    p_acct = sub.add_parser(
+        "account",
+        aliases=["accounts"],
+        help="管理多账号池（支持 Plus/Pro/Ultra 混合模型选路与 429 自动冷却故障转移）",
+    )
+    _add_color_option(p_acct)
+    p_acct.set_defaults(func=cmd_account)
+    acct_sub = p_acct.add_subparsers(dest="account_command", required=False)
+
+    p_acct_list = acct_sub.add_parser("list", help="列出多账号池中所有槽位、模型档位与冷却状态")
+    p_acct_list.add_argument("--json", action="store_true", help="以 JSON 格式输出脱敏后的账号池状态")
+    p_acct_list.add_argument("--show-secrets", action="store_true", help="显示未脱敏的完整账号邮箱")
+    _add_color_option(p_acct_list)
+    p_acct_list.set_defaults(func=cmd_account)
+
+    p_acct_add = acct_sub.add_parser("add", help="添加或更新账号槽位（首次入池自动无损保护原根登录态）")
+    p_acct_add.add_argument("name", nargs="?", default=None, help="可选：自定义槽位名称（留空自动按邮箱派生）")
+    p_acct_add.add_argument("--browser", choices=("auto", "chrome", "canary", "chromium", "brave", "edge", "arc", "browseros", "cdp"), default=None, help="指定扫描或启动的 Chromium 系浏览器")
+    p_acct_add.add_argument("--profile", default=None, help="指定浏览器 Profile 名称（如 'Default' 或 'Profile 2'）")
+    p_acct_add.add_argument("--cdp", action="store_true", help="从该槽位专用 CDP Profile 无头采集续期")
+    p_acct_add.add_argument("--cdp-login", action="store_true", help="打开独立可见 Profile 窗口登录 Google 账号并自动入池")
+    p_acct_add.add_argument("--cookie-file", default=None, help="从指定 Cookie / cURL 文本文件导入")
+    p_acct_add.add_argument("--clipboard", action="store_true", help="从系统剪贴板读取 Cookie / Copy as cURL")
+    p_acct_add.add_argument("--from-stdin", action="store_true", help="从标准输入读取 Cookie / Copy as cURL")
+    p_acct_add.add_argument("--no-wait", action="store_true", help="配合 --clipboard 仅读取当前剪贴板而不等待")
+    p_acct_add.add_argument("--wait-seconds", type=int, default=180, help="交互式登录或剪贴板等待超时秒数")
+    p_acct_add.add_argument("--authuser", default=None, help="显式指定 Google authuser 编号")
+    p_acct_add.add_argument("--use", action="store_true", help="入池后立即切换为当前默认活跃账号")
+    p_acct_add.add_argument("--show-secrets", action="store_true", help="同步报告中显示明文账号")
+    _add_color_option(p_acct_add)
+    p_acct_add.set_defaults(func=cmd_account)
+
+    p_acct_use = acct_sub.add_parser("use", help="切换当前默认活跃账号并同步根会话配置")
+    p_acct_use.add_argument("name", help="目标账号槽位名称")
+    _add_color_option(p_acct_use)
+    p_acct_use.set_defaults(func=cmd_account)
+
+    p_acct_rm = acct_sub.add_parser("remove", aliases=["rm", "delete"], help="从多账号池移除指定槽位")
+    p_acct_rm.add_argument("name", help="要移除的账号槽位名称")
+    _add_color_option(p_acct_rm)
+    p_acct_rm.set_defaults(func=cmd_account)
+
+    p_acct_ref = acct_sub.add_parser("refresh", help="按槽位来源刷新 Chrome/CDP 登录态或重跑同步并清零冷却")
+    p_acct_ref.add_argument("name", nargs="?", default=None, help="可选：指定槽位名（默认刷新当前活跃槽位）")
+    p_acct_ref.add_argument("--all", action="store_true", help="批量刷新池中所有账号槽位")
+    p_acct_ref.add_argument("--show-secrets", action="store_true", help="同步报告中显示明文令牌")
+    _add_color_option(p_acct_ref)
+    p_acct_ref.set_defaults(func=cmd_account)
+
+    p_acct_en = acct_sub.add_parser("enable", help="启用指定账号槽位参与池调度")
+    p_acct_en.add_argument("name", help="账号槽位名称")
+    _add_color_option(p_acct_en)
+    p_acct_en.set_defaults(func=cmd_account)
+
+    p_acct_dis = acct_sub.add_parser("disable", help="暂停指定账号槽位参与池调度")
+    p_acct_dis.add_argument("name", help="账号槽位名称")
+    _add_color_option(p_acct_dis)
+    p_acct_dis.set_defaults(func=cmd_account)
+
+    p_acct_clr = acct_sub.add_parser("clear-cooldown", help="手动清零指定槽位或全池的 429/错误冷却计时")
+    p_acct_clr.add_argument("name", nargs="?", default=None, help="可选：指定账号槽位名称")
+    p_acct_clr.add_argument("--all", action="store_true", help="清除池内全部账号的冷却状态")
+    _add_color_option(p_acct_clr)
+    p_acct_clr.set_defaults(func=cmd_account)
+
     p_sync = sub.add_parser("sync", help="自动抓取登录态页面参数、XSRF、灰度开关与可用模型")
+    p_sync.add_argument("-a", "--account", default=None, help="针对指定多账号池槽位执行同步")
     p_sync.add_argument("--cookie-file", help="临时指定其他 Cookie 文件")
     p_sync.add_argument("--authuser", default=None, help="指定 Google 多账号编号（如 0 / 1）")
     p_sync.add_argument("--allow-unauth", action="store_true", help="允许无登录态时执行协议探活")
@@ -8537,6 +9906,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.set_defaults(func=cmd_sync)
 
     p_status = sub.add_parser("status", help="查看当前登录状态、默认配置与最近会话坐标")
+    p_status.add_argument("-a", "--account", default=None, help="查看指定多账号池槽位的状态")
     p_status.add_argument("--verify", action="store_true", help="联网重新同步并校验登录态")
     p_status.add_argument("--allow-unauth", action="store_true", help="配合 --verify 允许无登录态探活")
     p_status.add_argument("--show-secrets", action="store_true", help="显示明文账号与令牌")
@@ -8544,6 +9914,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.set_defaults(func=cmd_status)
 
     p_models = sub.add_parser("models", help="查看当前账号可用模型、默认配置与全部模型/effort 参数表")
+    p_models.add_argument("-a", "--account", default=None, help="查看指定多账号池槽位的实时模型列表")
     p_models.add_argument("--refresh", action="store_true", help="重新向服务端请求实时可用模型清单")
     p_models.add_argument("--allow-unauth", action="store_true", help="允许无登录态初始化探活")
     _add_color_option(p_models)

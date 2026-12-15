@@ -15,6 +15,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -24,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +73,14 @@ MACOS_BROWSERS: dict[str, tuple[str, str, str]] = {
     "brave": ("~/Library/Application Support/BraveSoftware/Brave-Browser", "Brave Safe Storage", "Brave"),
     "edge": ("~/Library/Application Support/Microsoft Edge", "Microsoft Edge Safe Storage", "Microsoft Edge"),
     "arc": ("~/Library/Application Support/Arc/User Data", "Arc Safe Storage", "Arc"),
+    "browseros": ("~/Library/Application Support/BrowserOS", "BrowserClaw Safe Storage", "BrowserClaw"),
+}
+
+MACOS_KEYCHAIN_CANDIDATES: dict[str, tuple[tuple[str, str], ...]] = {
+    "browseros": (
+        ("BrowserClaw Safe Storage", "BrowserClaw"),
+        ("BrowserOS Safe Storage", "BrowserOS"),
+    ),
 }
 
 LINUX_BROWSERS: dict[str, tuple[str, str]] = {
@@ -78,10 +88,12 @@ LINUX_BROWSERS: dict[str, tuple[str, str]] = {
     "chromium": ("~/.config/chromium", "chromium"),
     "brave": ("~/.config/BraveSoftware/Brave-Browser", "brave"),
     "edge": ("~/.config/microsoft-edge", "microsoft-edge"),
+    "browseros": ("~/.config/browseros", "browseros"),
 }
 
 _AUTO_REFRESH_LOCK = threading.Lock()
 _LAST_AUTO_REFRESH_TS = 0.0
+_LAST_AUTO_REFRESH_BY_TARGET: dict[str, float] = {}
 _MIN_REFRESH_INTERVAL_SEC = 10.0
 
 
@@ -187,8 +199,24 @@ def _derive_browser_keys(browser: str) -> dict[str, bytes]:
     if sys.platform == "darwin":
         if b_key not in MACOS_BROWSERS:
             raise ValueError(i18n.tr(f"不支持的浏览器标识: {browser}（可选: {', '.join(MACOS_BROWSERS)}）"))
-        _, service, account = MACOS_BROWSERS[b_key]
-        pw = _get_macos_keychain_secret(service, account)
+        _, default_service, default_account = MACOS_BROWSERS[b_key]
+        kc_candidates = MACOS_KEYCHAIN_CANDIDATES.get(b_key, ((default_service, default_account),))
+        pw = ""
+        last_err: Exception | None = None
+        for idx_kc, (service, account) in enumerate(kc_candidates):
+            try:
+                pw = _get_macos_keychain_secret(service, account)
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                err_low = str(exc).lower()
+                if idx_kc + 1 < len(kc_candidates) and (
+                    "user canceled" in err_low or "interaction is not allowed" in err_low
+                ):
+                    raise
+        if not pw:
+            assert last_err is not None
+            raise last_err
         k10 = hashlib.pbkdf2_hmac("sha1", pw.encode("utf-8"), b"saltysalt", 1003, dklen=16)
         return {"v10": k10}
 
@@ -198,20 +226,23 @@ def _derive_browser_keys(browser: str) -> dict[str, bytes]:
         _, app_name = LINUX_BROWSERS[b_key]
         k10 = hashlib.pbkdf2_hmac("sha1", b"peanuts", b"saltysalt", 1, dklen=16)
         keys = {"v10": k10}
-        try:
-            proc = subprocess.run(
-                ["secret-tool", "lookup", "application", app_name],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                keys["v11"] = hashlib.pbkdf2_hmac(
-                    "sha1", proc.stdout.strip().encode("utf-8"), b"saltysalt", 1, dklen=16
+        app_candidates = ("browseros", "browserclaw") if b_key == "browseros" else (app_name,)
+        for cand_app in app_candidates:
+            try:
+                proc = subprocess.run(
+                    ["secret-tool", "lookup", "application", cand_app],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
                 )
-        except Exception:  # noqa: BLE001
-            pass
+                if proc.returncode == 0 and proc.stdout.strip():
+                    keys["v11"] = hashlib.pbkdf2_hmac(
+                        "sha1", proc.stdout.strip().encode("utf-8"), b"saltysalt", 1, dklen=16
+                    )
+                    break
+            except Exception:  # noqa: BLE001
+                pass
         return keys
 
     raise RuntimeError(i18n.tr("自动扫描浏览器 Cookie 仅支持 macOS 与 Linux（Windows 因 Chrome v20 App-Bound 保护请用 Copy as cURL）。"))
@@ -220,8 +251,12 @@ def _derive_browser_keys(browser: str) -> dict[str, bytes]:
 def _browser_user_data_dir(browser: str) -> Path:
     b_key = browser.lower().strip()
     if sys.platform == "darwin":
+        if b_key not in MACOS_BROWSERS:
+            raise ValueError(i18n.tr(f"不支持的浏览器标识: {browser}（可选: {', '.join(MACOS_BROWSERS)}）"))
         raw_dir = MACOS_BROWSERS[b_key][0]
     elif sys.platform == "linux":
+        if b_key not in LINUX_BROWSERS:
+            raise ValueError(i18n.tr(f"不支持的浏览器标识: {browser}（可选: {', '.join(LINUX_BROWSERS)}）"))
         raw_dir = LINUX_BROWSERS[b_key][0]
     else:
         raise RuntimeError(i18n.tr("当前操作系统不支持浏览器数据库扫描。"))
@@ -470,6 +505,150 @@ def scan_chrome_google_sessions(
     return results
 
 
+def _restore_file_bytes(path: Path, orig_bytes: bytes | None) -> None:
+    """字节级无损恢复目标凭证/状态文件（若调用前不存在则移除残留文件）。"""
+    import agx_cli as ga
+
+    if orig_bytes is None:
+        try:
+            if path.exists() or path.is_symlink():
+                path.unlink()
+        except OSError:
+            pass
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.rb.tmp"
+    try:
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, orig_bytes)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        ga._tighten_win32_user_acl(path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _sync_chrome_candidate(
+    *,
+    cand: dict[str, Any],
+    target_cf: Path,
+    target_sf: Path,
+    is_default_target: bool,
+    prior_target_state: dict[str, Any],
+    eff_authuser: str | None,
+    eff_auto_refresh: bool,
+    expected_email: str,
+    implicit_email: str,
+    palette: Any,
+    quiet: bool,
+) -> tuple[bool, dict[str, Any]]:
+    import agx_cli as ga
+
+    ga.write_secret_file(target_cf, cand["cookie_str"] + "\n")
+    sig = inspect.signature(ga.perform_sync)
+    params = sig.parameters
+    sync_kwargs: dict[str, Any] = {
+        "cookie_file": target_cf,
+        "allow_unauth": False,
+        "quiet": quiet,
+        "authuser_override": eff_authuser,
+    }
+    if "show_secrets" in params:
+        sync_kwargs["show_secrets"] = False
+    if palette is not None and "palette" in params:
+        sync_kwargs["palette"] = palette
+
+    if "state_file" in params:
+        sync_kwargs["state_file"] = target_sf
+        if "write_env" in params:
+            sync_kwargs["write_env"] = is_default_target
+        new_state = ga.perform_sync(**sync_kwargs)
+    else:
+        with ga._STATE_LOCK:
+            saved_cf = ga.COOKIE_FILE
+            saved_sf = ga.STATE_FILE
+            saved_lf = ga.STATE_LOCK_FILE
+            saved_ef = ga.ENV_FILE
+            temp_ef = target_sf.with_name(f".{target_sf.name}.env.tmp")
+            had_temp_ef = temp_ef.exists()
+            try:
+                if not is_default_target:
+                    ga.COOKIE_FILE = target_cf
+                    ga.STATE_FILE = target_sf
+                    ga.STATE_LOCK_FILE = target_sf.with_name(f".{target_sf.name}.lock")
+                    ga.ENV_FILE = temp_ef
+                new_state = ga.perform_sync(**sync_kwargs)
+            finally:
+                ga.COOKIE_FILE = saved_cf
+                ga.STATE_FILE = saved_sf
+                ga.STATE_LOCK_FILE = saved_lf
+                ga.ENV_FILE = saved_ef
+                if not is_default_target and not had_temp_ef and temp_ef.exists():
+                    try:
+                        temp_ef.unlink()
+                    except OSError:
+                        pass
+
+    if not isinstance(new_state, dict) or not new_state.get("logged_in"):
+        return False, {}
+
+    exp_em = str(expected_email or "").strip().lower()
+    imp_em = str(implicit_email or "").strip().lower()
+    got_em = str(new_state.get("email") or "").strip().lower()
+    if exp_em and got_em != exp_em:
+        return False, {}
+    if not exp_em and imp_em and got_em and got_em != imp_em:
+        return False, {}
+
+    disk_state = _read_json_dict(target_sf)
+    merged_state = dict(prior_target_state)
+    merged_state.update(disk_state)
+    merged_state.update(new_state)
+    for transient_k in ("_account_name", "_account_dir", "_cookie_file", "_state_file", "_refreshed_cookie"):
+        merged_state.pop(transient_k, None)
+
+    if eff_auto_refresh:
+        merged_state["cookie_source"] = {
+            "mode": "chrome",
+            "browser": cand["browser"],
+            "profile_id": cand["profile_id"],
+            "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    if is_default_target:
+        with ga._state_flock():
+            ga.write_secret_file(target_sf, json.dumps(merged_state, ensure_ascii=False, indent=2) + "\n")
+    else:
+        ga.write_secret_file(target_sf, json.dumps(merged_state, ensure_ascii=False, indent=2) + "\n")
+
+    return True, dict(merged_state)
+
+
 def bootstrap_chrome_login(
     *,
     browser: str = "",
@@ -478,8 +657,11 @@ def bootstrap_chrome_login(
     palette: Any = None,
     quiet: bool = False,
     auto_refresh: bool | None = None,
+    cookie_file: Path | None = None,
+    state_file: Path | None = None,
+    expected_email: str = "",
 ) -> tuple[bool, str, dict[str, Any]]:
-    """一键扫描本地浏览器 `.google.com` 登录态并执行首次同步与绑定（默认读取 config.json auth 配置）。"""
+    """一键扫描本地浏览器 `.google.com` 登录态并执行首次同步与绑定（支持定向文件与失败无损回滚）。"""
     if not is_supported_platform():
         return False, "", {}
     import agx_cli as ga
@@ -487,6 +669,8 @@ def bootstrap_chrome_login(
     ucfg = ga._load_user_cfg()
     auth_cfg = ucfg.get("auth") if isinstance(ucfg.get("auth"), dict) else {}
     eff_browser = (browser or str(auth_cfg.get("browser") or "auto")).strip() or "auto"
+    if eff_browser.lower() == "cdp":
+        return False, "", {}
     eff_profile = profile if profile is not None else (str(auth_cfg.get("profile") or "").strip() or None)
     cfg_au = str(auth_cfg.get("authuser") or "auto").strip()
     eff_authuser = authuser if authuser is not None else (None if cfg_au.lower() == "auto" else cfg_au)
@@ -500,117 +684,208 @@ def bootstrap_chrome_login(
     if not sessions:
         return False, "", {}
 
-    for cand in sessions:
-        if not quiet:
-            acct = f" · {ga.mask_secret(cand['user_name'], False)}" if cand["user_name"] else ""
-            print(
-                pal.meta(
-                    i18n.tr(
-                        f"检测到本地会话: {cand['browser']}/{cand['profile_id']} ({cand['display_name']}{acct}, {cand['key_count']} 键)，正在自动连接..."
-                    )
-                ),
-                flush=True,
-            )
-        ga.write_secret_file(ga.COOKIE_FILE, cand["cookie_str"] + "\n")
-        state = ga.perform_sync(
-            allow_unauth=False,
-            show_secrets=False,
-            authuser_override=eff_authuser,
-            palette=pal,
-            quiet=quiet,
-        )
-        if state.get("logged_in"):
-            if eff_auto_refresh:
-                with ga._state_flock():
-                    disk = ga.load_state() or state
-                    disk["cookie_source"] = {
-                        "mode": "chrome",
-                        "browser": cand["browser"],
-                        "profile_id": cand["profile_id"],
-                        "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    }
-                    ga.save_state(disk)
-                    state["cookie_source"] = disk["cookie_source"]
+    default_cf = Path(ga.COOKIE_FILE)
+    default_sf = Path(ga.STATE_FILE)
+    target_cf = Path(cookie_file).expanduser() if cookie_file is not None else default_cf
+    target_sf = Path(state_file).expanduser() if state_file is not None else default_sf
+    is_default_target = (target_cf.resolve() == default_cf.resolve()) and (target_sf.resolve() == default_sf.resolve())
+
+    orig_cookie_bytes = target_cf.read_bytes() if target_cf.is_file() else None
+    orig_state_bytes = target_sf.read_bytes() if target_sf.is_file() else None
+    prior_target_state = _read_json_dict(target_sf)
+    succeeded = False
+
+    try:
+        for cand in sessions:
             if not quiet:
-                print(pal.ok(i18n.tr(f"已自动连接本地 {cand['browser']} ({cand['profile_id']}) 并开启过期自动无感续期。")), flush=True)
-            return True, cand["cookie_str"], state
-    return False, "", {}
+                acct = f" · {ga.mask_secret(cand['user_name'], False)}" if cand["user_name"] else ""
+                print(
+                    pal.meta(
+                        i18n.tr(
+                            f"检测到本地会话: {cand['browser']}/{cand['profile_id']} ({cand['display_name']}{acct}, {cand['key_count']} 键)，正在自动连接..."
+                        )
+                    ),
+                    flush=True,
+                )
+            try:
+                ok_sync, synced_state = _sync_chrome_candidate(
+                    cand=cand,
+                    target_cf=target_cf,
+                    target_sf=target_sf,
+                    is_default_target=is_default_target,
+                    prior_target_state=prior_target_state,
+                    eff_authuser=eff_authuser,
+                    eff_auto_refresh=eff_auto_refresh,
+                    expected_email=expected_email,
+                    implicit_email="",
+                    palette=pal,
+                    quiet=quiet,
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            if ok_sync:
+                succeeded = True
+                if not quiet:
+                    print(
+                        pal.ok(
+                            i18n.tr(f"已自动连接本地 {cand['browser']} ({cand['profile_id']}) 并开启过期自动无感续期。")
+                        ),
+                        flush=True,
+                    )
+                return True, cand["cookie_str"], synced_state
+        return False, "", {}
+    finally:
+        if not succeeded:
+            _restore_file_bytes(target_cf, orig_cookie_bytes)
+            _restore_file_bytes(target_sf, orig_state_bytes)
 
 
-def try_auto_refresh_from_chrome(state: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+def try_auto_refresh_from_chrome(
+    state: dict[str, Any],
+    *,
+    cookie_file: Path | None = None,
+    state_file: Path | None = None,
+    expected_email: str = "",
+) -> tuple[bool, str, dict[str, Any]]:
     """当请求遇到 1061 会话轮换过期且当前绑定了 Chrome 来源时，自动从本地 Chrome 刷新一次 Cookie 与 XSRF。"""
     global _LAST_AUTO_REFRESH_TS
     if not is_supported_platform():
         return False, "", state
-    src = state.get("cookie_source")
+    st = state if isinstance(state, dict) else {}
+    src = st.get("cookie_source")
     if not isinstance(src, dict) or src.get("mode") != "chrome":
         return False, "", state
 
+    import agx_cli as ga
+
+    default_cf = Path(ga.COOKIE_FILE)
+    default_sf = Path(ga.STATE_FILE)
+    target_cf = (
+        Path(cookie_file).expanduser()
+        if cookie_file is not None
+        else (Path(str(st["_cookie_file"])).expanduser() if st.get("_cookie_file") else default_cf)
+    )
+    target_sf = (
+        Path(state_file).expanduser()
+        if state_file is not None
+        else (Path(str(st["_state_file"])).expanduser() if st.get("_state_file") else default_sf)
+    )
+    is_default_target = (target_cf.resolve() == default_cf.resolve()) and (target_sf.resolve() == default_sf.resolve())
+    target_key = str(target_cf.resolve())
+
     with _AUTO_REFRESH_LOCK:
         now = time.monotonic()
-        if (now - _LAST_AUTO_REFRESH_TS) < _MIN_REFRESH_INTERVAL_SEC:
-            import agx_cli as ga
-
-            return True, ga.load_cookie(), ga.load_state()
-        _LAST_AUTO_REFRESH_TS = now
+        last_ts = _LAST_AUTO_REFRESH_BY_TARGET.get(target_key, 0.0)
+        if last_ts > 0.0 and (now - last_ts) < _MIN_REFRESH_INTERVAL_SEC and target_cf.is_file():
+            try:
+                cached_ck = ga.load_cookie(target_cf)
+            except Exception:  # noqa: BLE001
+                cached_ck = ""
+            cached_st = _read_json_dict(target_sf) or dict(st)
+            exp_em_cached = str(expected_email or "").strip().lower()
+            got_em_cached = str(cached_st.get("email") or "").strip().lower()
+            if cached_ck and cached_st.get("logged_in") and (not exp_em_cached or got_em_cached == exp_em_cached):
+                for tk in ("_account_name", "_account_dir", "_cookie_file", "_state_file"):
+                    if tk in st:
+                        cached_st[tk] = st[tk]
+                return True, cached_ck, cached_st
 
         browser = str(src.get("browser") or "chrome")
         prof_id = str(src.get("profile_id") or "") or None
-        try:
-            import agx_cli as ga
+        orig_cookie_bytes = target_cf.read_bytes() if target_cf.is_file() else None
+        orig_state_bytes = target_sf.read_bytes() if target_sf.is_file() else None
+        prior_target_state = _read_json_dict(target_sf)
+        prev_au = str(st.get("authuser") or "").strip() or None
+        prev_email = str(st.get("email") or "").strip()
+        refreshed = False
 
+        try:
             sessions = scan_chrome_google_sessions(browser=browser, profile=prof_id)
             if not sessions and prof_id:
                 sessions = scan_chrome_google_sessions(browser=browser, profile=None)
             if not sessions:
-                return False, "", state
+                return False, "", {}
 
             for cand in sessions:
-                ga.write_secret_file(ga.COOKIE_FILE, cand["cookie_str"] + "\n")
-                prev_au = str(state.get("authuser") or "").strip() or None
-                new_state = ga.perform_sync(
-                    allow_unauth=False,
-                    quiet=True,
-                    authuser_override=prev_au,
-                )
-                if new_state.get("logged_in"):
-                    with ga._state_flock():
-                        disk = ga.load_state() or new_state
-                        disk["cookie_source"] = {
-                            "mode": "chrome",
-                            "browser": cand["browser"],
-                            "profile_id": cand["profile_id"],
-                            "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                        }
-                        ga.save_state(disk)
-                        new_state["cookie_source"] = disk["cookie_source"]
+                try:
+                    ok_sync, new_state = _sync_chrome_candidate(
+                        cand=cand,
+                        target_cf=target_cf,
+                        target_sf=target_sf,
+                        is_default_target=is_default_target,
+                        prior_target_state=prior_target_state,
+                        eff_authuser=prev_au,
+                        eff_auto_refresh=True,
+                        expected_email=expected_email,
+                        implicit_email=prev_email,
+                        palette=None,
+                        quiet=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    continue
+                if ok_sync:
+                    refreshed = True
+                    _LAST_AUTO_REFRESH_TS = time.monotonic()
+                    _LAST_AUTO_REFRESH_BY_TARGET[target_key] = _LAST_AUTO_REFRESH_TS
+                    for tk in ("_account_name", "_account_dir", "_cookie_file", "_state_file"):
+                        if tk in st:
+                            new_state[tk] = st[tk]
                     return True, cand["cookie_str"], new_state
         except Exception:  # noqa: BLE001
-            return False, "", state
-    return False, "", state
+            return False, "", {}
+        finally:
+            if not refreshed:
+                _restore_file_bytes(target_cf, orig_cookie_bytes)
+                _restore_file_bytes(target_sf, orig_state_bytes)
+    return False, "", {}
 
 
 def refresh_or_bootstrap_session(
     state: dict[str, Any],
     *,
     allow_interactive_bootstrap: bool = False,
+    cookie_file: Path | None = None,
+    state_file: Path | None = None,
+    expected_email: str = "",
 ) -> tuple[bool, str, dict[str, Any]]:
     """统一会话自愈入口：已绑定 Chrome 时无感刷新；未绑定但在交互终端时尝试首次扫描绑定本机 Chrome。"""
     if not is_supported_platform():
         return False, "", state
-    src = state.get("cookie_source")
+    st = state if isinstance(state, dict) else {}
+    src = st.get("cookie_source")
     if isinstance(src, dict) and src.get("mode") == "chrome":
-        return try_auto_refresh_from_chrome(state)
+        return try_auto_refresh_from_chrome(
+            st,
+            cookie_file=cookie_file,
+            state_file=state_file,
+            expected_email=expected_email,
+        )
     if allow_interactive_bootstrap and sys.stdin.isatty():
         try:
-            prev_au = str(state.get("authuser") or "").strip() or None
+            prev_au = str(st.get("authuser") or "").strip() or None
+            eff_cf = (
+                Path(cookie_file).expanduser()
+                if cookie_file is not None
+                else (Path(str(st["_cookie_file"])).expanduser() if st.get("_cookie_file") else None)
+            )
+            eff_sf = (
+                Path(state_file).expanduser()
+                if state_file is not None
+                else (Path(str(st["_state_file"])).expanduser() if st.get("_state_file") else None)
+            )
             ok_b, new_ck, new_st = bootstrap_chrome_login(
                 authuser=prev_au,
                 quiet=True,
                 auto_refresh=None,
+                cookie_file=eff_cf,
+                state_file=eff_sf,
+                expected_email=expected_email,
             )
             if ok_b and new_ck:
+                for tk in ("_account_name", "_account_dir", "_cookie_file", "_state_file"):
+                    if tk in st:
+                        new_st[tk] = st[tk]
                 return True, new_ck, new_st
         except Exception:  # noqa: BLE001
-            return False, "", state
+            return False, "", {}
     return False, "", state

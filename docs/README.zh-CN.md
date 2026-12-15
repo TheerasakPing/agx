@@ -24,7 +24,7 @@
 请帮我在本机一键配置 agx 以实现 Antigravity / Gemini 额度翻倍（除首次可能需在 macOS 钥匙串弹窗点允许或点击 Tailscale 授权链接外，全程自动完成）：
 
 1. 在 agx 仓库根目录运行 `./install.sh`，并验证 `agx --help` 可用。
-2. 直接运行 `agx login` 自动扫描本机 Chromium 系浏览器（Chrome / Arc / Brave / Edge）的 `.google.com` 登录态并开启过期后台无感续期，同时自动按当前账号实际订阅档位（Ultra / Pro / Free）与 `/agent` 或 `/app` 权限匹配最优可用模型（如需配置代理或多账号槽位可用 `agx config set ...`）。
+2. 直接运行 `agx login` 自动扫描本机 Chromium 系浏览器（Chrome / Arc / Brave / Edge / BrowserOS）的 `.google.com` 登录态并开启过期后台无感续期（Windows 下首次运行 `agx login --cdp-login` 即可启用无头 CDP 自动续期；可用 `agx account add` 添加多账号池开启按模型选路与 429 自动故障转移）。
 3. 运行 `agx mcp-agent install` 按当前账号实时可用模型生成并安装 `agx-relay` 插件（含 `/gemini-web*` 下拉直选菜单与 `flash_lite` 轻量 Subagent 省配额转发器），并将 `"agx": {"command": "agx", "args": ["mcp-serve"]}` 安全合并写入 `~/.gemini/config/mcp_config.json`。
 4. 如需同时开启 Tailscale 公网 HTTPS MCP：运行 `agx mcp-http start --daemon --idle-timeout 60` 与 `agx mcp-http funnel on`（若输出 Tailscale 授权链接请发我点击后重跑），执行 `agx mcp-http token --ttl 30m` 输出公网接入地址、30 分钟限时令牌及关闭命令 `tailscale funnel off`。
 ```
@@ -105,6 +105,8 @@ agx                                              # 全屏 TUI (触控板/滚轮�
 agx resume [关键词]                               # 免传 ID 搜索接续 40~200 轮网页历史聊天 (Cookie 轮换过期自动从 Chrome 续期)
 agx -r https://share.gemini.google/ExAmPlEShArE  # 直接接续分享短链 / 网页 URL / c_xxx (加 --classic 切终端原生主屏幕回滚)
 agx chat "审阅 @src/mcp_http.py @ui.png"          # 单轮对话 (@file 内联本地文本并自动上传图片/PDF; --output-format json)
+agx login --cdp-login                            # Windows / 跨平台专用 Profile 登录并绑定后续后台无头 CDP 自动续期
+agx account add && agx account list              # 多账号池管理 (Plus/Pro/Ultra 混合选路、`agx account use <名>` 与 429 自动故障转移)
 agx lang zh-CN                                   # 切换界面语言 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; 支持 --lang 与 /lang 热切)
 ```
 
@@ -113,7 +115,7 @@ agx lang zh-CN                                   # 切换界面语言 (auto|en|z
 | `触控板 / 滚轮 / ↑↓` · `Option+↑↓` | 基于 `DECSET 1007` 顺滑滚动历史记录（完全保留鼠标直接划选复制代码） · 翻阅历史输入提问 |
 | `Shift+Tab` / `Ctrl+O` / `Ctrl+Q` | 切换思考强度 (`auto..max`) / 切换 `∴ Thinking` 思考树 (`expanded/compact/off`) / 一键退出 |
 | `Ctrl+P` / `/resume` / `/more [N]` | 回答 `151` 问卷与 `154` 确认卡 / 搜索切换网页会话 / 拉取最多 `200` 轮更早历史 (`/top`, `/bottom`) |
-| `/copy [code\|编号]` / `/export` | 一键复制清洗后回复或第 N 个代码块 / 导出 `0600` Markdown |
+| `/account` / `/copy [code\|编号]` / `/export` | 查看或切换多账号池槽位 / 一键复制清洗后回复或第 N 个代码块 / 导出 `0600` Markdown |
 
 **公网零信任安全防线**
 

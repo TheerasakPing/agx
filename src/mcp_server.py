@@ -35,6 +35,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+import account_pool as ap
 import agx_cli as ga
 import i18n
 import interactive_support as isup
@@ -195,6 +196,9 @@ def _apply_task_to_relay_unlocked(rel: dict[str, Any], task: dict[str, Any]) -> 
         changed = True
     if task.get("model_actual") and rel.get("last_model_actual") != str(task["model_actual"]):
         rel["last_model_actual"] = str(task["model_actual"])
+        changed = True
+    if task.get("account_name") and rel.get("account_name") != str(task["account_name"]):
+        rel["account_name"] = str(task["account_name"])
         changed = True
     if marker and rel.get("last_synced_marker") != marker and t_status in ("completed", "needs_input", "needs_approval"):
         rel["turn_count"] = int(rel.get("turn_count") or 0) + 1
@@ -538,6 +542,7 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
         conv_id = str(task.get("conversation_id") or "")
         parent_req_id = str(task.get("parent_request_id") or "")
         parent_resp_id = str(task.get("parent_response_id") or "")
+        bound_acct = str(req_cfg.get("account") or task.get("account_name") or "").strip()
         cur_pid = os.getpid()
         task["worker_pid"] = cur_pid
         task["worker_create_time"] = int(task.get("worker_create_time") or _get_win32_process_create_time(cur_pid))
@@ -599,10 +604,34 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
         if not state.get("logged_in"):
             raise RuntimeError(i18n.tr("当前未登录 Gemini Agent，请先在终端运行 `agx login` 连接本机 Chrome 或导入 Cookie。"))
 
-        # 若指定了目标会话/URL/分享链接且尚无父坐标，先解析一次
+        eff_pref_acct = bound_acct
+        if eff_pref_acct and ap.has_pool_accounts():
+            cands_check = ap.select_candidate_slots(
+                requested_model=str(req_cfg.get("model") or ""),
+                preferred_account=eff_pref_acct,
+                include_cooling_fallback=False,
+            )
+            if not cands_check:
+                eff_pref_acct = ""
+                if conv_id:
+                    conv_id = ""
+                    parent_req_id = ""
+                    parent_resp_id = ""
+
+        # 若指定了目标会话/URL/分享链接且尚无父坐标，先在目标槽位上解析一次
         raw_conv_target = str(req_cfg.get("conversation_target") or "").strip()
         if raw_conv_target and not conv_id:
-            resolved = isup.resolve_conversation_target(raw_conv_target, state, cookie_str, load_turns=True, history_limit=4)
+            res_state, res_cookie = state, cookie_str
+            if ap.has_pool_accounts():
+                cands_for_conv = ap.select_candidate_slots(
+                    requested_model=str(req_cfg.get("model") or ""),
+                    preferred_account=eff_pref_acct,
+                )
+                if cands_for_conv:
+                    eff_pref_acct = cands_for_conv[0].name
+                    res_state = ga._decorate_slot_state(cands_for_conv[0])
+                    res_cookie = cands_for_conv[0].cookie_str
+            resolved = isup.resolve_conversation_target(raw_conv_target, res_state, res_cookie, load_turns=True, history_limit=4)
             conv_id = str(resolved["conversation_id"])
             parent_req_id = str(resolved.get("parent_request_id") or "")
             parent_resp_id = str(resolved.get("parent_response_id") or "")
@@ -612,13 +641,16 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                     cur["conversation_id"] = conv_id
                     cur["parent_request_id"] = parent_req_id
                     cur["parent_response_id"] = parent_resp_id
+                    if eff_pref_acct:
+                        cur["account_name"] = eff_pref_acct
                     cur["updated_at"] = _utc_now_iso()
                     _write_task_unlocked(tid, cur)
 
-        result = ga.stream_gemini_turn(
+        result = ga.stream_gemini_turn_pooled(
             prompt_text,
             state,
             cookie_str,
+            preferred_account=eff_pref_acct,
             model=req_cfg.get("model") or None,
             effort=req_cfg.get("effort") or None,
             transport=req_cfg.get("transport") or None,
@@ -677,6 +709,8 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                 cur["parent_request_id"] = str(summary["requestId"])
             if summary.get("responseId"):
                 cur["parent_response_id"] = str(summary["responseId"])
+            if result.get("account_name"):
+                cur["account_name"] = str(result["account_name"])
             cur["status"] = final_status
             cur["worker_pid"] = 0
             cur["worker_create_time"] = 0
@@ -803,6 +837,49 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
 # MCP 工具实现
 # ---------------------------------------------------------------------------
 
+def _build_mcp_account_pool_summary() -> dict[str, Any]:
+    if not ap.has_pool_accounts():
+        return {
+            "enabled": False,
+            "active": "",
+            "total": 0,
+            "ready": 0,
+            "cooling": 0,
+            "accounts": [],
+        }
+    rows = ap.list_accounts()
+    cfg = ap.load_pool_config()
+    enabled_rows = [r for r in rows if r.get("enabled", True)]
+    ready = sum(
+        1
+        for r in enabled_rows
+        if bool(r.get("logged_in")) and float(r.get("cooldown_remaining_sec") or 0.0) <= 0.0
+    )
+    cooling = sum(1 for r in enabled_rows if float(r.get("cooldown_remaining_sec") or 0.0) > 0.0)
+    return {
+        "enabled": True,
+        "active": str(cfg.get("active") or ""),
+        "total": len(rows),
+        "ready": ready,
+        "cooling": cooling,
+        "accounts": [
+            {
+                "name": r["name"],
+                "active": bool(r["active"]),
+                "enabled": bool(r["enabled"]),
+                "logged_in": bool(r["logged_in"]),
+                "email_masked": ga.mask_secret(str(r.get("email") or ""), False),
+                "tier_badge": r.get("tier_badge") or "",
+                "models_count": int(r.get("models_count") or 0),
+                "cooldown_remaining_sec": float(r.get("cooldown_remaining_sec") or 0.0),
+                "fail_count": int(r.get("fail_count") or 0),
+                "cookie_source_mode": r.get("cookie_source_mode") or "",
+            }
+            for r in rows
+        ],
+    }
+
+
 def _tool_auth_status(args: dict[str, Any]) -> dict[str, Any]:
     verify = bool(args.get("verify", False))
     state = ga.load_state()
@@ -815,17 +892,17 @@ def _tool_auth_status(args: dict[str, Any]) -> dict[str, Any]:
             sync_error = _redact_diagnostic(str(exc))
     if not state.get("logged_in"):
         try:
-            import chrome_cookie as _cc
-
-            ok_ref, new_ck, new_st = _cc.try_auto_refresh_from_chrome(state)
+            ok_ref, new_ck, new_st = ga._try_auto_refresh_session(state)
             if ok_ref and new_ck:
                 cookie_str, state = new_ck, new_st
                 sync_error = ""
         except Exception:  # noqa: BLE001
             pass
+    pool_summary = _build_mcp_account_pool_summary()
+    view_state = ap.build_merged_pool_state(state) if pool_summary["enabled"] else state
     cookies = ga.cookie_to_dict(cookie_str)
     health = ga.check_cookie_health(cookies)
-    defaults = ga.get_effective_defaults(state)
+    defaults = ga.get_effective_defaults(view_state)
     models = [
         {
             "display": ga.model_display_name_from_record(m),
@@ -833,11 +910,12 @@ def _tool_auth_status(args: dict[str, Any]) -> dict[str, Any]:
             "mode_id": m.get("id", ""),
             "category": m.get("mode_category", ""),
         }
-        for m in (state.get("available_models") or [])
+        for m in (view_state.get("available_models") or [])
         if isinstance(m, dict)
     ]
+    is_logged_in = bool(state.get("logged_in") or pool_summary["ready"] > 0)
     return {
-        "logged_in": bool(state.get("logged_in")),
+        "logged_in": is_logged_in,
         "synced_at": state.get("synced_at") or "",
         "account_masked": ga.mask_secret(str(state.get("email") or ""), False),
         "authuser": state.get("authuser", "0"),
@@ -846,26 +924,36 @@ def _tool_auth_status(args: dict[str, Any]) -> dict[str, Any]:
         "webchannel_signing_ok": bool(health.get("signing_ok")),
         "defaults": defaults,
         "available_models": models,
+        "account_pool": pool_summary,
         "sync_error": sync_error,
-        "remediation": "" if state.get("logged_in") else i18n.tr("请在终端运行 `agx login` 导入并同步最新浏览器 Cookie。"),
+        "remediation": "" if is_logged_in else i18n.tr("请在终端运行 `agx login` 导入并同步最新浏览器 Cookie。"),
     }
 
 
 def _load_auth_or_auto_refresh(*, sync_if_missing: bool = False) -> tuple[dict[str, Any], str]:
-    """加载会话态与 Cookie；若缓存已标记掉线但绑定了本机 Chrome，后台无感刷新一次。"""
+    """加载会话态与 Cookie；若缓存已标记掉线但绑定了本机 Chrome / CDP，后台无感刷新一次；若启用了多账号池则叠加全池模型视图。"""
     state = ga.load_state()
     cookie_str = ga.load_cookie()
     if sync_if_missing and cookie_str and not state.get("synced_at"):
         state = ga.perform_sync(allow_unauth=False, quiet=True)
     if not state.get("logged_in"):
         try:
-            import chrome_cookie as _cc
-
-            ok_ref, new_ck, new_st = _cc.try_auto_refresh_from_chrome(state)
+            ok_ref, new_ck, new_st = ga._try_auto_refresh_session(state)
             if ok_ref and new_ck:
-                return new_st, new_ck
+                state, cookie_str = new_st, new_ck
         except Exception:  # noqa: BLE001
             pass
+    if ap.has_pool_accounts():
+        cands = ap.select_candidate_slots()
+        if cands:
+            base = ga._decorate_slot_state(cands[0])
+            cookie_str = cands[0].cookie_str or cookie_str
+            state = ap.build_merged_pool_state(base)
+            for tk in ("_account_name", "_account_dir", "_cookie_file", "_state_file"):
+                if tk in base:
+                    state[tk] = base[tk]
+        else:
+            state = ap.build_merged_pool_state(state)
     return state, cookie_str
 
 
@@ -1351,6 +1439,7 @@ def _tool_mcp_model(args: dict[str, Any]) -> dict[str, Any]:
             rel["conversation_id"] = ""
             rel["parent_request_id"] = ""
             rel["parent_response_id"] = ""
+            rel["account_name"] = ""
             rel["last_task_id"] = ""
             rel["last_synced_marker"] = ""
             rel["turn_count"] = 0
@@ -1460,6 +1549,7 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
             rel["conversation_id"] = ""
             rel["parent_request_id"] = ""
             rel["parent_response_id"] = ""
+            rel["account_name"] = ""
             rel["last_task_id"] = ""
             rel["last_synced_marker"] = ""
             rel["turn_count"] = 0
@@ -1537,9 +1627,11 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
             "conversation_id": conv_id,
             "parent_request_id": parent_req_id,
             "parent_response_id": parent_resp_id,
+            "account_name": str(rel.get("account_name") or ""),
             "pending_request": {
                 "prompt": composed_prompt,
                 "conversation_target": conv_id,
+                "account": str(rel.get("account_name") or ""),
                 "model": eff_model,
                 "effort": eff_effort,
                 "transport": None,

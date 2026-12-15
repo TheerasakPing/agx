@@ -447,14 +447,36 @@ def fetch_conversation_turns(
 
     if not raw_turns and rpc_error and not _retried:
         try:
-            import chrome_cookie as _cc
+            from pathlib import Path as _Path
 
-            ok_ref, new_ck, new_st = _cc.refresh_or_bootstrap_session(
-                state,
-                allow_interactive_bootstrap=allow_interactive_bootstrap,
+            slot_cf = _Path(str(state["_cookie_file"])).expanduser() if state.get("_cookie_file") else None
+            slot_sf = _Path(str(state["_state_file"])).expanduser() if state.get("_state_file") else None
+            slot_prof = (
+                _Path(str(state["_account_dir"])).expanduser() / "cdp-profile"
+                if state.get("_account_dir")
+                else None
             )
+            slot_email = str(state.get("email") or "").strip()
+            ok_ref, new_ck, new_st = ga._try_auto_refresh_session(
+                state,
+                cookie_file=slot_cf,
+                state_file=slot_sf,
+                profile_dir=slot_prof,
+                expected_email=slot_email,
+            )
+            if not ok_ref and allow_interactive_bootstrap:
+                import chrome_cookie as _cc
+
+                ok_ref, new_ck, new_st = _cc.refresh_or_bootstrap_session(
+                    state,
+                    allow_interactive_bootstrap=allow_interactive_bootstrap,
+                    cookie_file=slot_cf,
+                    state_file=slot_sf,
+                    expected_email=slot_email,
+                )
             if ok_ref and new_ck:
                 state.update(new_st)
+                state["_refreshed_cookie"] = new_ck
                 return fetch_conversation_turns(
                     cid,
                     state,
@@ -651,18 +673,14 @@ def hydrate_summary_interactive_prompts(
             if target_turn.get("responseId") and not summary.get("responseId"):
                 summary["responseId"] = str(target_turn["responseId"])
             if persist_conversation and cid and (summary.get("requestId") or summary.get("responseId")):
-                with ga._state_flock():
-                    disk_st = ga.load_state()
-                    base_st = disk_st if disk_st else state
-                    last_conv = dict(base_st.get("last_conversation") or {})
-                    last_conv["conversationId"] = cid
-                    if summary.get("requestId"):
-                        last_conv["parentRequestId"] = str(summary["requestId"])
-                    if summary.get("responseId"):
-                        last_conv["parentResponseId"] = str(summary["responseId"])
-                    state["last_conversation"] = last_conv
-                    base_st["last_conversation"] = last_conv
-                    ga.save_state(base_st)
+                last_conv = dict(state.get("last_conversation") or {})
+                last_conv["conversationId"] = cid
+                if summary.get("requestId"):
+                    last_conv["parentRequestId"] = str(summary["requestId"])
+                if summary.get("responseId"):
+                    last_conv["parentResponseId"] = str(summary["responseId"])
+                state["last_conversation"] = last_conv
+                ga._persist_state_for_target(state, update_last_conversation=last_conv)
 
     return summary
 
@@ -747,6 +765,17 @@ def fetch_account_conversations(
 
     auth_expired = False
     if not _retried and (rpc_error or (not convs and not page_token)):
+        from pathlib import Path as _Path
+
+        slot_cf = _Path(str(state["_cookie_file"])).expanduser() if state.get("_cookie_file") else None
+        slot_sf = _Path(str(state["_state_file"])).expanduser() if state.get("_state_file") else None
+        slot_prof = (
+            _Path(str(state["_account_dir"])).expanduser() / "cdp-profile"
+            if state.get("_account_dir")
+            else None
+        )
+        slot_email = str(state.get("email") or "").strip()
+
         need_chrome_recover = False
         if not cookie_str or http_status in ("401", "403") or rpc_error:
             need_chrome_recover = True
@@ -754,7 +783,13 @@ def fetch_account_conversations(
             # MaZiqc 在 Cookie 过期退化为访客态时可能返回 HTTP 200 + 空数组；在线核验一次真实登录态以区分"真新号 0 记录"与"Cookie 已过期"
             try:
                 old_snlm0e = str(state.get("snlm0e") or "")
-                synced = ga.perform_sync(allow_unauth=False, quiet=True)
+                synced = ga.perform_sync(
+                    cookie_file=slot_cf,
+                    state_file=slot_sf,
+                    write_env=(slot_cf is None),
+                    allow_unauth=False,
+                    quiet=True,
+                )
                 state.update(synced)
                 if not synced.get("logged_in"):
                     need_chrome_recover = True
@@ -775,14 +810,26 @@ def fetch_account_conversations(
         if need_chrome_recover:
             recovered = False
             try:
-                import chrome_cookie as _cc
-
-                ok_ref, new_ck, new_st = _cc.refresh_or_bootstrap_session(
+                ok_ref, new_ck, new_st = ga._try_auto_refresh_session(
                     state,
-                    allow_interactive_bootstrap=allow_interactive_bootstrap,
+                    cookie_file=slot_cf,
+                    state_file=slot_sf,
+                    profile_dir=slot_prof,
+                    expected_email=slot_email,
                 )
+                if not ok_ref and allow_interactive_bootstrap:
+                    import chrome_cookie as _cc
+
+                    ok_ref, new_ck, new_st = _cc.refresh_or_bootstrap_session(
+                        state,
+                        allow_interactive_bootstrap=allow_interactive_bootstrap,
+                        cookie_file=slot_cf,
+                        state_file=slot_sf,
+                        expected_email=slot_email,
+                    )
                 if ok_ref and new_ck:
                     state.update(new_st)
+                    state["_refreshed_cookie"] = new_ck
                     retried_res = fetch_account_conversations(
                         state,
                         new_ck,
@@ -794,6 +841,7 @@ def fetch_account_conversations(
                         _retried=True,
                     )
                     retried_res["refreshed_from_chrome"] = True
+                    retried_res["refreshed_cookie"] = new_ck
                     return retried_res
             except Exception:  # noqa: BLE001
                 recovered = False
@@ -851,8 +899,10 @@ def run_conversation_picker_cli(
         )
         if res.get("refreshed_from_chrome"):
             import agx_cli as _ga
+            from pathlib import Path as _Path
 
-            cookie_str = _ga.load_cookie() or cookie_str
+            slot_cf = _Path(str(state["_cookie_file"])).expanduser() if state.get("_cookie_file") else None
+            cookie_str = str(res.get("refreshed_cookie") or state.get("_refreshed_cookie") or _ga.load_cookie(slot_cf) or cookie_str)
         if res.get("auth_expired") and not res.get("conversations"):
             print(pal.error(i18n.tr("当前登录 Cookie 已过期失效，请先在终端运行一次 `agx login` 自动连接本机 Chrome。")))
         seen_ids = {c["id"] for c in all_convs}
@@ -930,7 +980,10 @@ def _search_account_conversations_by_title(
             allow_interactive_bootstrap=(page_idx == 0 and sys.stdin.isatty()),
         )
         if res.get("refreshed_from_chrome"):
-            cur_ck = ga.load_cookie() or cur_ck
+            from pathlib import Path as _Path
+
+            slot_cf = _Path(str(state["_cookie_file"])).expanduser() if state.get("_cookie_file") else None
+            cur_ck = str(res.get("refreshed_cookie") or state.get("_refreshed_cookie") or ga.load_cookie(slot_cf) or cur_ck)
         if res.get("http_status") != "200":
             break
         convs = list(res.get("conversations") or [])

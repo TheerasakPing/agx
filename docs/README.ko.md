@@ -24,7 +24,7 @@
 Antigravity / Gemini 쿼터를 2배로 활용할 수 있도록 내 컴퓨터에 agx를 자동 설정해 주세요(브라우저 cURL 복사 및 Tailscale 승인 링크 클릭 시에만 일시 중지):
 
 1. agx 저장소에서 `./install.sh`를 실행하고 `agx --help`를 확인합니다.
-2. `agx login`을 실행합니다(macOS/Linux에서 로컬 브라우저 `.google.com` 로그인 세션을 자동 감지하고 계정 구독 등급에 맞는 최적 모델을 자동 선택하며, 프록시/다중 계정은 `agx config`로 설정 가능).
+2. `agx login`을 실행합니다(macOS/Linux에서 로컬 브라우저 `.google.com` 로그인 세션 자동 감지, Windows는 최초 1회 `agx login --cdp-login`으로 헤드리스 CDP 자동 갱신 활성화, `agx account add`로 다중 계정 풀 및 429 자동 장애 조치 구성 가능).
 3. `agx mcp-agent install`로 `/gemini-web*` 드롭다운 모델 선택기 및 경량 `flash_lite` Subagent 쿼터 절약 전달 플러그인을 설치하고 `~/.gemini/config/mcp_config.json`에 `"agx": {"command": "agx", "args": ["mcp-serve"]}`를 병합합니다.
 4. Tailscale 원격 HTTPS MCP도 필요하면 `agx mcp-http start --daemon --idle-timeout 60` 및 `agx mcp-http funnel on`을 실행하고, `agx mcp-http token --ttl 30m`으로 공인 URL, 30분 단기 토큰, 종료 명령 `tailscale funnel off`를 출력합니다.
 ```
@@ -75,6 +75,8 @@ agx                                              # 풀스크린 TUI (트랙패�
 agx resume [키워드]                               # ID 없이 40~200턴 웹 채팅 검색·재개 (/more 더보기 및 Chrome 세션 자동 갱신)
 agx -r https://share.gemini.google/ExAmPlEShArE  # 공유 링크 / URL / c_xxx 이어하기 (--classic 네이티브 스크롤백)
 agx chat "@src/mcp_http.py @ui.png 검토"          # 단발성 CLI (@file 텍스트 및 이미지/PDF 첨부; --output-format json)
+agx login --cdp-login                            # Windows / 크로스 플랫폼 전용 Profile 로그인 및 헤드리스 CDP 자동 세션 갱신
+agx account add && agx account list              # 다중 계정 풀 (Plus/Pro/Ultra 티어 라우팅, `agx account use <이름>` 및 429 자동 장애 조치)
 agx lang ko                                      # UI 언어 전환 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang 지원)
 ```
 

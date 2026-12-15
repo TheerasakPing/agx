@@ -24,7 +24,7 @@
 Antigravity / Gemini の利用枠を 2 倍にできるよう agx を自動設定してください（ブラウザの cURL コピーと Tailscale 認証 URL のクリック時のみ一時停止）：
 
 1. agx リポジトリで `./install.sh` を実行し、`agx --help` を確認する。
-2. `agx login` を実行する（macOS/Linux ではローカル Chromium 系ブラウザの `.google.com` セッションを自動検出し、アカウントの契約ティアに合わせて最適な利用可能モデルを自動選択。プロキシや複数アカウント設定は `agx config` で変更可能）。
+2. `agx login` を実行する（macOS/Linux ではローカル Chromium 系ブラウザの `.google.com` セッションを自動検出；Windows では初回 `agx login --cdp-login` でヘッドレス CDP 自動更新を有効化、`agx account add` でマルチアカウントプール＆429 自動フェイルオーバーを構成可能）。
 3. `agx mcp-agent install` を実行して `/gemini-web*` ドロップダウンモデル選択＋軽量 `flash_lite` Subagent 転送プラグインを導入し、`~/.gemini/config/mcp_config.json` に `"agx": {"command": "agx", "args": ["mcp-serve"]}` を安全にマージする。
 4. Tailscale 経由のリモート HTTPS MCP も有効化する場合：`agx mcp-http start --daemon --idle-timeout 60` と `agx mcp-http funnel on` を実行し、`agx mcp-http token --ttl 30m` で公開 URL・30 分期限付きトークン・停止コマンド `tailscale funnel off` を出力する。
 ```
@@ -75,6 +75,8 @@ agx                                              # フルスクリーン TUI (�
 agx resume [キーワード]                           # ID 不要で 40〜200 ターンの Web 履歴を検索・再開 (/more 対応・Chrome 自動セッション更新)
 agx -r https://share.gemini.google/ExAmPlEShArE  # 共有リンク / URL / c_xxx から再開 (--classic でネイティブスクロール)
 agx chat "@src/mcp_http.py @ui.png を監査"        # 単発 CLI (@file テキスト添付・画像/PDF アップロード; --output-format json 対応)
+agx login --cdp-login                            # Windows / クロスプラットフォーム専用 Profile ログイン＋ヘッドレス CDP 自動更新
+agx account add && agx account list              # マルチアカウントプール (Plus/Pro/Ultra 自動ルーティング・`agx account use`・429 自動フェイルオーバー)
 agx lang ja                                      # UI言語切替 (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang 対応)
 ```
 

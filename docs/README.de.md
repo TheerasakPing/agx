@@ -24,7 +24,7 @@
 Installiere und konfiguriere agx auf meinem System, um mein Antigravity- / Gemini-Kontingent zu verdoppeln (pausiere nur, wenn ich einen Browser-cURL kopieren oder einen Tailscale-Link anklicken muss):
 
 1. Führe `./install.sh` im agx-Repository aus und prüfe `agx --help`.
-2. Führe `agx login` aus (erkennt automatisch die lokale Browser-`.google.com`-Sitzung und wählt automatisch das beste verfügbare Modell meines Kontos; Proxy/Multikonto per `agx config` einstellbar).
+2. Führe `agx login` aus (erkennt unter macOS/Linux automatisch die lokale Browser-`.google.com`-Sitzung; unter Windows einmalig `agx login --cdp-login` für automatische Headless-CDP-Erneuerung und `agx account add` für Multi-Account-Pool mit 429-Auto-Failover).
 3. Führe `agx mcp-agent install` aus (`/gemini-web*`-Dropdown-Auswahl + schlanker `flash_lite`-Subagent) und trage `"agx": {"command": "agx", "args": ["mcp-serve"]}` sicher in `~/.gemini/config/mcp_config.json` ein.
 4. Optional für Remote-HTTPS-MCP via Tailscale: starte `agx mcp-http start --daemon --idle-timeout 60` und `agx mcp-http funnel on`, erstelle ein Token per `agx mcp-http token --ttl 30m` und gib die URL samt `tailscale funnel off` aus.
 ```
@@ -74,6 +74,8 @@ agx launch claude                                # Isolierte Claude-Code- / `agx
 agx                                              # Vollbild-TUI (Trackpad-Scrollen via DECSET 1007 + Maus-Kopieren + Live-tok/s)
 agx resume [Suchwort]                            # 40–200 Web-Verlaufsrunden fortsetzen (/more + automatische Chrome-Session-Erneuerung)
 agx chat "Prüfe @src/mcp_http.py @ui.png"        # Direkt-CLI (@file bettet Text & Bilder/PDFs ein; --output-format json)
+agx login --cdp-login                            # Dedizierter Profil-Login unter Windows + automatische Headless-CDP-Erneuerung
+agx account add && agx account list              # Multi-Account-Pool (Plus/Pro/Ultra-Routing, `agx account use <Name>` & 429-Auto-Failover)
 agx lang de                                      # UI-Sprache wechseln (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang)
 ```
 

@@ -45,6 +45,7 @@ from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 
+import account_pool as ap
 import agx_cli as ga
 import i18n
 import interactive_support as isup
@@ -83,6 +84,7 @@ TUI_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/pick", "打开交互选择面板（或 /pick <编号> 快速选推荐选项）"),
     ("/save", "将当前模型、effort 与通道保存为全局默认"),
     ("/models", "列出当前账号实时可用模型与 Vertex 模型名"),
+    ("/account", "查看或切换当前 TUI 绑定账号槽位（/account [list|auto|名称]）"),
     ("/status", "查看账号、会话与网关综合状态"),
     ("/history", "查看本次 TUI 提问历史"),
     ("/list", "从服务端拉取近期 Agent 会话列表"),
@@ -967,18 +969,23 @@ class TuiSlashCompleter(Completer):
 
         if cmd_l in ("/m", "/model"):
             seen: set[str] = set()
-            for rec in self.tui.state.get("available_models", []):
+            for rec in self.tui._effective_model_state().get("available_models", []):
                 if not isinstance(rec, dict):
                     continue
                 disp = ga.model_display_name_from_record(rec)
                 for alias in ga.model_short_aliases(rec):
                     if alias not in seen:
                         seen.add(alias)
-                        candidates.append((alias, f"当前账号模型: {disp}"))
+                        candidates.append((alias, f"当前可用模型: {disp}"))
             for cat_alias, (cat_enum, _) in ga.MODE_CATEGORY_SPECS.items():
                 if cat_alias not in seen:
                     seen.add(cat_alias)
                     candidates.append((cat_alias, cat_enum))
+        elif cmd_l in ("/account", "/accounts"):
+            candidates = [("list", "查看账号池全部槽位状态"), ("auto", "启用账号池自动选路与 429 故障转移")]
+            if ap.has_pool_accounts():
+                for row in ap.list_accounts():
+                    candidates.append((row["name"], f"[{row.get('tier_badge') or 'Unknown'}] 绑定该账号槽位"))
         elif cmd_l in ("/e", "/effort"):
             candidates = [
                 ("auto", "模型默认"),
@@ -1131,6 +1138,8 @@ class GeminiTuiApp:
         self.args = args
         self.state = state
         self.cookie_str = cookie_str
+        self.bound_account: str = str(getattr(args, "account", None) or "").strip()
+        self.current_slot_name: str = str(state.get("_account_name") or self.bound_account or "")
 
         defaults = ga.get_effective_defaults(state)
         self.model: str = args.model if getattr(args, "model", None) is not None else defaults["model"]
@@ -1180,7 +1189,7 @@ class GeminiTuiApp:
                 self._startup_notice = "本地尚无历史会话记录，已自动开启新会话"
 
         # 校验初始模型与 effort 参数合法性
-        ga.resolve_model_spec(self.model, self.mode_id, self.state)
+        ga.resolve_model_spec(self.model, self.mode_id, self._effective_model_state())
         ga.resolve_effort_spec(self.effort)
 
         # 运行时交互与流式状态
@@ -1247,8 +1256,22 @@ class GeminiTuiApp:
         self.app: Application[Any] = Application(**app_kwargs)
         self.app.ttimeoutlen = 0.05
 
+    def _effective_model_state(self) -> dict[str, Any]:
+        """未显式锁定单槽位且启用多账号池时，返回全池合并模型状态视图。"""
+        if not self.bound_account and ap.has_pool_accounts():
+            return ap.build_merged_pool_state(self.state)
+        return self.state
+
     def _reload_auth_if_changed(self) -> None:
         """检测外部是否更新了 cookie.txt / session_state.json（如另开终端执行 agx login）并热同步。"""
+        if self.bound_account and ap.has_pool_accounts():
+            try:
+                slot = ap.get_account_slot(self.bound_account)
+                self.cookie_str = slot.cookie_str
+                self.state = ga._decorate_slot_state(slot)
+                return
+            except KeyError:
+                self.bound_account = ""
         csig = vg._LiveRuntimeStore._safe_sig(ga.COOKIE_FILE)
         if csig != self._cookie_sig:
             self.cookie_str = ga.load_cookie()
@@ -1290,9 +1313,10 @@ class GeminiTuiApp:
             self.invalidate()
 
     def current_model_display(self) -> str:
+        eff_st = self._effective_model_state()
         try:
-            cat_enum, _, mid = ga.resolve_model_spec(self.model, self.mode_id, self.state)
-            return ga.format_model_display(cat_enum, mid, self.state)
+            cat_enum, _, mid = ga.resolve_model_spec(self.model, self.mode_id, eff_st)
+            return ga.format_model_display(cat_enum, mid, eff_st)
         except ValueError:
             return self.model
 
@@ -2680,17 +2704,20 @@ class GeminiTuiApp:
             if not turn_finished and loop.is_running():
                 loop.call_soon_threadsafe(_apply_frame, snap)
 
+        def _on_event_bg(ev_name: str, ev_payload: Any) -> None:
+            if ev_name == "account_failover" and isinstance(ev_payload, dict) and not turn_finished and loop.is_running():
+                msg = i18n.tr(
+                    f"账号 `{ev_payload.get('from')}` 遇到 {ev_payload.get('reason')}，已自动切换至 `{ev_payload.get('to')}` 重试…"
+                )
+                loop.call_soon_threadsafe(self.flash, msg, 5.0)
+
         def _worker() -> dict[str, Any]:
-            attachments: list[dict[str, Any]] = []
-            eff_cookie = self.cookie_str
-            if media_files:
-                attachments = ga.upload_media_attachments(media_files, self.state, eff_cookie)
-                eff_cookie = ga.load_cookie() or eff_cookie
-                self.cookie_str = eff_cookie
-            return ga.stream_gemini_turn(
+            res = ga.stream_gemini_turn_pooled(
                 prompt_text,
                 self.state,
-                eff_cookie,
+                self.cookie_str,
+                preferred_account=self.bound_account,
+                media_items=media_files or None,
                 model=self.model,
                 mode_id=self.mode_id or None,
                 effort=self.effort,
@@ -2703,10 +2730,15 @@ class GeminiTuiApp:
                 timeout=self.timeout,
                 allow_unauth=self.allow_unauth,
                 persist_conversation=True,
-                attachments=attachments or None,
                 on_frame=_on_frame_bg,
+                on_event=_on_event_bg,
                 cancel_event=cancel_event,
             )
+            if res.get("account_name"):
+                self.current_slot_name = str(res["account_name"])
+            if self.state.get("_refreshed_cookie"):
+                self.cookie_str = str(self.state["_refreshed_cookie"])
+            return res
 
         try:
             result = await asyncio.to_thread(_worker)
@@ -3055,6 +3087,7 @@ class GeminiTuiApp:
                 "TUI 交互命令与快捷键",
                 [
                     "/m, /model [代号]        热切模型（如 /m carbon / neon / hydrogen / pro）",
+                    "/account [名称|list|auto] 查看多账号池或切换当前 TUI 绑定账号槽位",
                     "/e, /effort [档位]       切换思考强度（auto / low / medium / high / max）",
                     "/think [模式]            切换思考展示并重绘（expanded / compact / off）",
                     "/md [auto|plain|raw]     切换去 Markdown 清洗模式",
@@ -3238,9 +3271,10 @@ class GeminiTuiApp:
             return True
 
         if cmd_l in ("/m", "/model"):
+            eff_st = self._effective_model_state()
             if not arg:
                 lines: list[Any] = [f"当前模型: {self.current_model_display()}"]
-                for rec in self.state.get("available_models", []):
+                for rec in eff_st.get("available_models", []):
                     if not isinstance(rec, dict):
                         continue
                     disp = ga.model_display_name_from_record(rec)
@@ -3251,14 +3285,84 @@ class GeminiTuiApp:
                 self.add_notice("模型切换", lines, level="info")
                 return True
             try:
-                cat_enum, _, mid = ga.resolve_model_spec(arg, "", self.state)
+                cat_enum, _, mid = ga.resolve_model_spec(arg, "", eff_st)
                 self.model = arg
                 self.mode_id = ""
-                disp = ga.format_model_display(cat_enum, mid, self.state)
+                disp = ga.format_model_display(cat_enum, mid, eff_st)
                 self.flash(f"已切换模型 -> {disp}")
                 self.add_notice("模型已切换", [f"当前模型: {disp} (effort={self.effort})"], level="ok")
             except ValueError as exc:
                 self.add_notice("切换模型失败", [str(exc)], level="error")
+            return True
+
+        if cmd_l in ("/account", "/accounts"):
+            if not arg or arg.lower() == "list":
+                pool_on = ap.has_pool_accounts()
+                bind_desc = self.bound_account or ("自动池路由 (429 自动故障转移)" if pool_on else "default (单账号)")
+                lines = [f"当前 TUI 绑定策略: {bind_desc}"]
+                if pool_on:
+                    for r in ap.list_accounts():
+                        mark = "✦" if r["active"] else " "
+                        pin = " [TUI锁定]" if self.bound_account == r["name"] else ""
+                        em = ga.mask_secret(str(r.get("email") or ""), False) or "-"
+                        rem = float(r.get("cooldown_remaining_sec") or 0.0)
+                        st_txt = (
+                            "已停用"
+                            if not r["enabled"]
+                            else (f"冷却中 {int(round(rem))}s" if rem > 0 else ("就绪" if r["logged_in"] else "未登录"))
+                        )
+                        mdls = ", ".join(r.get("model_titles") or []) or "-"
+                        lines.append(
+                            f"{mark} {r['name']:14s} [{r.get('tier_badge') or 'Unknown'}] {st_txt}{pin} | {em} | {mdls}"
+                        )
+                    lines.append("提示: 输入 `/account <名称>` 锁定单号，输入 `/account auto` 恢复池自动调度。")
+                else:
+                    em = ga.mask_secret(str(self.state.get("email") or ""), False) or "-"
+                    badge = ap.account_tier_badge(self.state)
+                    lines.append(f"✦ default [{badge}] | {em}（终端执行 `agx account add` 可添加多账号）")
+                self.add_notice("多账号池状态", lines, level="info")
+                return True
+
+            if arg.lower() in ("auto", "pool"):
+                self.bound_account = ""
+                slot = ga._resolve_cli_slot(None)
+                self.state = ga._decorate_slot_state(slot)
+                self.cookie_str = slot.cookie_str
+                self.current_slot_name = slot.name
+                self.conv_id = ""
+                self.parent_req_id = ""
+                self.parent_resp_id = ""
+                self.flash("✓ 已切换为账号池自动路由（遇 429 自动故障转移）")
+                self.add_notice(
+                    "账号绑定已更新",
+                    ["当前 TUI 已恢复多账号池自动选路模式（会话坐标已重置为新会话）。"],
+                    level="ok",
+                )
+                self.touch()
+                return True
+
+            try:
+                slot = ga._resolve_cli_slot(arg)
+                self.bound_account = "" if slot.is_legacy_root else slot.name
+                self.current_slot_name = slot.name
+                self.state = ga._decorate_slot_state(slot)
+                self.cookie_str = slot.cookie_str
+                self.conv_id = ""
+                self.parent_req_id = ""
+                self.parent_resp_id = ""
+                self.mode_id = ""
+                if not ap.account_supports_model(self.state, self.model, ""):
+                    self.model = ga.get_effective_defaults(self.state)["model"]
+                badge = ap.account_tier_badge(self.state)
+                self.flash(f"✓ 已绑定账号: {slot.name} [{badge}]")
+                self.add_notice(
+                    "账号已切换",
+                    [f"当前 TUI 已绑定账号槽位 `{slot.name}` [{badge}]（已开启新会话）。"],
+                    level="ok",
+                )
+                self.touch()
+            except Exception as exc:  # noqa: BLE001
+                self.add_notice("切换账号失败", [str(exc)], level="error")
             return True
 
         if cmd_l in ("/e", "/effort"):
@@ -3398,7 +3502,7 @@ class GeminiTuiApp:
             return True
 
         if cmd_l == "/models":
-            catalog = vg.build_vertex_model_catalog(self.state)
+            catalog = vg.build_vertex_model_catalog(self._effective_model_state())
             lines = [f"当前模型: {self.current_model_display()}"]
             for item in catalog[:10]:
                 lines.append(f"• {item['baseModelId']:22s} -> {item['displayName']}")
@@ -3410,10 +3514,12 @@ class GeminiTuiApp:
             health = ga.check_cookie_health(cookies)
             gw = self._gw_status_info()
             gw_txt = f"运行中 ({gw['urls']['base_url']})" if (gw["running"] or gw["external_running"]) else "未启动"
+            acct_lbl = self.bound_account or (f"池自动路由 (最近:{self.current_slot_name or '-'})" if ap.has_pool_accounts() else "default")
             self.add_notice(
                 "当前 TUI 综合状态",
                 [
                     f"模型 / 强度: {self.current_model_display()} | effort={self.effort} | thinking={self.thinking_mode}",
+                    f"账号绑定:    {acct_lbl}",
                     f"通道 / 排版: mode={self.mode} | feature={self.feature_mode} | markdown={self.markdown_mode}",
                     f"会话坐标:    {self.conv_id or '新会话'} | 本次已对话 {len(self.turns_history)} 轮",
                     f"账号同步:    {self.state.get('synced_at') or '(未同步)'} | Cookie={health['total_keys']} 键",
@@ -3800,9 +3906,16 @@ class GeminiTuiApp:
 def run_tui(args: argparse.Namespace) -> int:
     """加载会话态并启动全屏交互 TUI（首次未登录时自动尝试连接本机 Chrome 会话）。"""
     pal = ga.get_palette(args)
-    cookie_str = ga.load_cookie()
-    state = ga.load_state()
-    if (not cookie_str or not state.get("logged_in")) and not getattr(args, "allow_unauth", False) and sys.stdin.isatty():
+    acct_arg = getattr(args, "account", None)
+    slot = ga._resolve_cli_slot(acct_arg)
+    cookie_str = ga.load_cookie() if slot.is_legacy_root else slot.cookie_str
+    state = ga.load_state() if slot.is_legacy_root else ga._decorate_slot_state(slot)
+    if (
+        (not cookie_str or not state.get("logged_in"))
+        and not getattr(args, "allow_unauth", False)
+        and sys.stdin.isatty()
+        and slot.is_legacy_root
+    ):
         try:
             import chrome_cookie as _cc
 
@@ -3815,7 +3928,18 @@ def run_tui(args: argparse.Namespace) -> int:
 
     if getattr(args, "auto_sync", False) or not state.get("synced_at"):
         if cookie_str or getattr(args, "allow_unauth", False):
-            state = ga.perform_sync(allow_unauth=bool(getattr(args, "allow_unauth", False)), palette=pal)
+            synced = ga.perform_sync(
+                cookie_file=None if slot.is_legacy_root else slot.cookie_file,
+                state_file=slot.state_file,
+                write_env=slot.is_legacy_root or slot.is_active,
+                allow_unauth=bool(getattr(args, "allow_unauth", False)),
+                palette=pal,
+            )
+            if not slot.is_legacy_root and synced.get("logged_in"):
+                ap.save_slot_runtime_state(slot, synced, cookie_str=cookie_str, persist_conversation=True)
+                state = ga._decorate_slot_state(slot, synced)
+            else:
+                state = synced
             print("")
 
     if not state.get("logged_in") and not getattr(args, "allow_unauth", False):

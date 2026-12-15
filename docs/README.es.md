@@ -24,7 +24,7 @@
 Instala y configura agx en mi equipo para duplicar mi cuota de Antigravity / Gemini (pausa solo si debo copiar un cURL del navegador o hacer clic en un enlace de Tailscale):
 
 1. Ejecuta `./install.sh` en el repositorio agx y comprueba `agx --help`.
-2. Ejecuta `agx login` (detecta automáticamente la sesión `.google.com` del navegador local y adapta automáticamente el mejor modelo disponible de mi cuenta; usa `agx config` para proxy o multicuenta).
+2. Ejecuta `agx login` (detecta automáticamente la sesión `.google.com` del navegador local en macOS/Linux; en Windows ejecuta `agx login --cdp-login` una vez para autorrenovación CDP sin cabeza, y usa `agx account add` para pool multicuenta y failover automático ante 429).
 3. Ejecuta `agx mcp-agent install` (menú desplegable `/gemini-web*` + Subagent ligero `flash_lite`) y añade `"agx": {"command": "agx", "args": ["mcp-serve"]}` en `~/.gemini/config/mcp_config.json` conservando mis servidores MCP existentes.
 4. Si también necesito acceso MCP HTTPS remoto por Tailscale: ejecuta `agx mcp-http start --daemon --idle-timeout 60` y `agx mcp-http funnel on`, genera un token con `agx mcp-http token --ttl 30m` e imprime la URL junto con `tailscale funnel off`.
 ```
@@ -74,6 +74,8 @@ agx launch claude                                # Sesión aislada de Claude Cod
 agx                                              # TUI a pantalla completa (scroll por trackpad + arrastrar para copiar + tok/s en vivo)
 agx resume [filtro]                              # Buscar y retomar 40-200 turnos web (/more y autorrenovación de sesión desde Chrome)
 agx chat "Revisa @src/mcp_http.py @ui.png"       # CLI directo (@file adjunta texto e imágenes/PDF; --output-format json)
+agx login --cdp-login                            # Inicio de sesión con perfil dedicado en Windows + autorrenovación CDP headless
+agx account add && agx account list              # Pool multicuenta (ruteo Plus/Pro/Ultra, `agx account use <nombre>` y failover automático 429)
 agx lang es                                      # Cambiar idioma de interfaz (auto|en|zh-CN|zh-TW|ja|ko|es|fr|de; --lang / /lang)
 ```
 
