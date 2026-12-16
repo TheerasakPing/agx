@@ -879,7 +879,7 @@ def _emit_streamed_svg_cards(text: str, palette: AnsiPalette) -> None:
         blks = _sr.extract_svg_blocks(text)
         if not blks:
             return
-        max_c = max(32, min(shutil.get_terminal_size((88, 24)).columns - 6, 76))
+        max_c = max(36, min(shutil.get_terminal_size((100, 24)).columns - 4, 112))
         for blk in blks:
             print(_sr.render_svg_block_ansi(blk, max_cols=max_c, color_enabled=palette.enabled, mode=mode))
     except Exception:  # noqa: BLE001
@@ -919,8 +919,9 @@ def render_clean_text(text: str, palette: AnsiPalette) -> str:
                     if svg_mode != "off":
                         blks = _sr.extract_svg_blocks(f"```{lang}\n" + "\n".join(code_buf) + "\n```")
                         if blks:
-                            max_c = max(32, min(shutil.get_terminal_size((88, 24)).columns - 6, 76))
-                            lines_out.append(_sr.render_svg_block_ansi(blks[0], max_cols=max_c, color_enabled=palette.enabled, mode=svg_mode))
+                            max_c = max(36, min(shutil.get_terminal_size((100, 24)).columns - 4, 112))
+                            for blk in blks:
+                                lines_out.append(_sr.render_svg_block_ansi(blk, max_cols=max_c, color_enabled=palette.enabled, mode=svg_mode))
                             rendered_svg = True
                 except Exception:  # noqa: BLE001
                     rendered_svg = False

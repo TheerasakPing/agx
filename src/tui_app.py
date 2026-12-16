@@ -148,6 +148,7 @@ TUI_STYLE = Style.from_dict({
     "table.header": "#5fafff bold",
     "quote": "#9a9a9a",
     "meta": "#808080",
+    "muted": "#808080",
     "ok": "#5fd787",
     "warn": "#ffd75f",
     "error": "#ff5f5f bold",
@@ -822,22 +823,24 @@ def _render_answer_text_lines(
                     if _sr.get_svg_render_mode() != "off":
                         blks = _sr.extract_svg_blocks(f"```{lang}\n" + "\n".join(code_buf) + "\n```")
                         if blks:
-                            ptk_frags = _sr.render_svg_ptk_fragments(
-                                blks[0].raw_svg,
-                                max_cols=min(72, max(28, width - 8)),
-                                indent="  ",
-                            )
-                            cur_row: StyleAndTextTuples = []
-                            for st_s, tx_s in ptk_frags:
-                                parts_nl = tx_s.split("\n")
-                                for pidx, seg_s in enumerate(parts_nl):
-                                    if seg_s:
-                                        cur_row.append((st_s, seg_s))
-                                    if pidx < len(parts_nl) - 1:
-                                        rendered_svg_lines.append(cur_row or [("class:text", "")])
-                                        cur_row = []
-                            if cur_row:
-                                rendered_svg_lines.append(cur_row)
+                            svg_max_cols = min(112, max(32, width - 4))
+                            for blk in blks:
+                                ptk_frags = _sr.render_svg_ptk_fragments(
+                                    blk.raw_svg,
+                                    max_cols=svg_max_cols,
+                                    indent="  ",
+                                )
+                                cur_row: StyleAndTextTuples = []
+                                for st_s, tx_s in ptk_frags:
+                                    parts_nl = tx_s.split("\n")
+                                    for pidx, seg_s in enumerate(parts_nl):
+                                        if seg_s:
+                                            cur_row.append((st_s, seg_s))
+                                        if pidx < len(parts_nl) - 1:
+                                            rendered_svg_lines.append(cur_row or [("class:text", "")])
+                                            cur_row = []
+                                if cur_row:
+                                    rendered_svg_lines.append(cur_row)
                 except Exception:  # noqa: BLE001
                     rendered_svg_lines = []
             if rendered_svg_lines:
