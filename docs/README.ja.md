@@ -33,7 +33,7 @@ Antigravity / Gemini の利用枠を 2 倍にできるよう agx を自動設定
 
 <img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **なぜ利用枠が 2 倍になるのか？**
 
-Google アカウントには IDE/CLI 枠（Antigravity / API）とは別に、独立した **Gemini Web Agent サンドボックス枠（`gemini.google.com/agent`）** が存在します。`agx` は Web 側の `4 Carbon (effort=max)` を MCP サーバー化し、Antigravity から軽量な `flash` サブエージェント経由で重い設計推論やコード監査をオフロードすることで、メイン枠の消費を半減させます。
+Google アカウントには IDE/CLI 枠（Antigravity / API）とは別に、独立した **Gemini Web Agent サンドボックス枠（`gemini.google.com/agent`）** が存在します。`agx` は Web 側の `4 Carbon (effort=high)` を MCP サーバー化し、Antigravity から軽量な `flash` サブエージェント経由で重い設計推論やコード監査をオフロードすることで、メイン枠の消費を半減させます。
 
 <img src="../assets/mcp.svg" width="16" height="16" align="absmiddle" /> **Antigravity で MCP と Subagent を使う（2 ステップ）**
 

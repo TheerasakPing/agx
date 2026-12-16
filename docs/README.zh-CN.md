@@ -33,7 +33,7 @@
 
 <img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **为什么能让额度翻倍？**
 
-同一个 Google 账号拥有**两套完全独立的配额池**：IDE/CLI 配额（Antigravity / API）与 **Gemini 网页版云端沙盒（`gemini.google.com/agent`）**。`agx` 把网页版 `4 Carbon (effort=max)` 封装为标准 MCP 工具，让 Antigravity 通过轻量 `flash` 子代理把重度架构推演、代码审计与长耗时调研卸载到网页端并行执行，主会话高阶配额消耗直降一半以上。
+同一个 Google 账号拥有**两套完全独立的配额池**：IDE/CLI 配额（Antigravity / API）与 **Gemini 网页版云端沙盒（`gemini.google.com/agent`）**。`agx` 把网页版 `4 Carbon (effort=high)` 封装为标准 MCP 工具，让 Antigravity 通过轻量 `flash` 子代理把重度架构推演、代码审计与长耗时调研卸载到网页端并行执行，主会话高阶配额消耗直降一半以上。
 
 <img src="../assets/mcp.svg" width="16" height="16" align="absmiddle" /> **在 Antigravity / Claude Code 中下拉直选网页模型 + 轻量 Subagent 极省配额转发**
 

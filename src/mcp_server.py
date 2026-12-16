@@ -1276,14 +1276,14 @@ def _build_mcp_selectable_catalog(state: dict[str, Any]) -> list[dict[str, Any]]
         catalog: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         eff_by_cat = {
-            "MODE_CATEGORY_ULTRA": "max",
-            "MODE_CATEGORY_PRO": "max",
+            "MODE_CATEGORY_ULTRA": "high",
+            "MODE_CATEGORY_PRO": "high",
             "MODE_CATEGORY_THINKING": "high",
             "MODE_CATEGORY_FAST_DYNAMIC_THINKING": "high",
-            "MODE_CATEGORY_FAST": "auto",
-            "MODE_CATEGORY_FLASH_PLUS": "auto",
-            "MODE_CATEGORY_FLASH_LITE": "auto",
-            "MODE_CATEGORY_AUTO": "auto",
+            "MODE_CATEGORY_FAST": "high",
+            "MODE_CATEGORY_FLASH_PLUS": "high",
+            "MODE_CATEGORY_FLASH_LITE": "high",
+            "MODE_CATEGORY_AUTO": "high",
         }
         cat_rank = {
             "MODE_CATEGORY_ULTRA": 0,
@@ -1308,7 +1308,7 @@ def _build_mcp_selectable_catalog(state: dict[str, Any]) -> list[dict[str, Any]]
             if not primary_id or primary_id in seen_ids:
                 continue
             seen_ids.add(primary_id)
-            rec_eff = eff_by_cat.get(cat, "auto")
+            rec_eff = eff_by_cat.get(cat, "high")
             sel_alias = f"{primary_id}-max" if cat == "MODE_CATEGORY_ULTRA" else (f"{primary_id}-xhigh" if cat == "MODE_CATEGORY_PRO" else primary_id)
             catalog.append({
                 "id": primary_id,
@@ -1323,16 +1323,16 @@ def _build_mcp_selectable_catalog(state: dict[str, Any]) -> list[dict[str, Any]]
                 "id": "auto",
                 "selector_alias": "auto",
                 "display": "Auto (Gemini Web Dynamic)",
-                "recommended_effort": "auto",
+                "recommended_effort": "high",
                 "category": "MODE_CATEGORY_AUTO",
             })
         return catalog
 
     return [
-        {"id": "auto", "selector_alias": "auto", "display": "Auto (Gemini Web Dynamic)", "recommended_effort": "auto", "category": "MODE_CATEGORY_AUTO"},
-        {"id": "carbon", "selector_alias": "carbon-max", "display": "4 Carbon (Ultra / Deep Think)", "recommended_effort": "max", "category": "MODE_CATEGORY_ULTRA"},
-        {"id": "neon", "selector_alias": "neon-xhigh", "display": "4 Neon (Pro / Extra High)", "recommended_effort": "max", "category": "MODE_CATEGORY_PRO"},
-        {"id": "hydrogen", "selector_alias": "hydrogen", "display": "4 Hydrogen (Fast)", "recommended_effort": "auto", "category": "MODE_CATEGORY_FAST"},
+        {"id": "auto", "selector_alias": "auto", "display": "Auto (Gemini Web Dynamic)", "recommended_effort": "high", "category": "MODE_CATEGORY_AUTO"},
+        {"id": "carbon", "selector_alias": "carbon-max", "display": "4 Carbon (Ultra / Deep Think)", "recommended_effort": "high", "category": "MODE_CATEGORY_ULTRA"},
+        {"id": "neon", "selector_alias": "neon-xhigh", "display": "4 Neon (Pro / Extra High)", "recommended_effort": "high", "category": "MODE_CATEGORY_PRO"},
+        {"id": "hydrogen", "selector_alias": "hydrogen", "display": "4 Hydrogen (Fast)", "recommended_effort": "high", "category": "MODE_CATEGORY_FAST"},
     ]
 
 
@@ -1418,7 +1418,7 @@ def _tool_mcp_model(args: dict[str, Any]) -> dict[str, Any]:
                 rel["model"] = str(defaults.get("model") or "auto")
                 changed = True
             if not rel.get("effort"):
-                rel["effort"] = str(defaults.get("effort") or "auto")
+                rel["effort"] = str(defaults.get("effort") or "high")
                 changed = True
         if bool(args.get("reset_context", False)):
             rel["conversation_id"] = ""
@@ -1448,7 +1448,7 @@ def _tool_mcp_model(args: dict[str, Any]) -> dict[str, Any]:
             _write_relay_unlocked(sk, rel)
 
     eff_model = str(rel.get("model") or defaults.get("model") or "auto")
-    eff_effort = str(rel.get("effort") or defaults.get("effort") or "auto")
+    eff_effort = str(rel.get("effort") or defaults.get("effort") or "high")
     eff_feature = str(rel.get("feature_mode") or defaults.get("feature_mode") or "remy")
     try:
         cat_e, _, mid_e = ga.resolve_model_spec(eff_model, "", state)
@@ -1564,7 +1564,7 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
 
         defaults = ga.get_effective_defaults(state)
         eff_model = m_override or str(rel.get("model") or defaults.get("model") or "auto")
-        eff_effort = e_override or str(rel.get("effort") or defaults.get("effort") or "auto")
+        eff_effort = e_override or str(rel.get("effort") or defaults.get("effort") or "high")
         eff_feature = f_override or str(rel.get("feature_mode") or defaults.get("feature_mode") or "remy")
         if not rel.get("model"):
             rel["model"] = eff_model

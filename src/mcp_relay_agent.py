@@ -262,14 +262,14 @@ def build_account_relay_presets(state: dict[str, Any] | None = None) -> list[dic
     avail = st.get("available_models") if isinstance(st, dict) else None
 
     eff_label_by_cat = {
-        "MODE_CATEGORY_ULTRA": ("max", "Deep Think Max"),
-        "MODE_CATEGORY_PRO": ("max", "Extra High"),
+        "MODE_CATEGORY_ULTRA": ("high", "Deep Think High"),
+        "MODE_CATEGORY_PRO": ("high", "Deep Think High"),
         "MODE_CATEGORY_THINKING": ("high", "Extended Thinking"),
         "MODE_CATEGORY_FAST_DYNAMIC_THINKING": ("high", "Dynamic Thinking"),
-        "MODE_CATEGORY_FAST": ("auto", "Fast"),
-        "MODE_CATEGORY_FLASH_PLUS": ("auto", "Fast"),
-        "MODE_CATEGORY_FLASH_LITE": ("auto", "Lite"),
-        "MODE_CATEGORY_AUTO": ("auto", "Auto Routing"),
+        "MODE_CATEGORY_FAST": ("high", "Fast High"),
+        "MODE_CATEGORY_FLASH_PLUS": ("high", "Fast High"),
+        "MODE_CATEGORY_FLASH_LITE": ("high", "Lite High"),
+        "MODE_CATEGORY_AUTO": ("high", "Auto High"),
     }
 
     presets: list[dict[str, str]] = []
@@ -301,7 +301,7 @@ def build_account_relay_presets(state: dict[str, Any] | None = None) -> list[dic
             if not slug or slug in seen_slugs:
                 continue
             seen_slugs.add(slug)
-            eff_val, tier_badge = eff_label_by_cat.get(cat, ("auto", "Web"))
+            eff_val, tier_badge = eff_label_by_cat.get(cat, ("high", "Web"))
             presets.append({
                 "slug": slug,
                 "model_arg": base_alias,
@@ -316,26 +316,26 @@ def build_account_relay_presets(state: dict[str, Any] | None = None) -> list[dic
             {
                 "slug": "carbon",
                 "model_arg": "carbon",
-                "effort": "max",
+                "effort": "high",
                 "display": "4 Carbon",
-                "menu_label": "Gemini Web · 4 Carbon (Deep Think Max)",
-                "short_desc": i18n.tr("Gemini Web · 4 Carbon (Deep Think Max) — 切换当前会话走轻量 Subagent 省配额转发"),
+                "menu_label": "Gemini Web · 4 Carbon (Deep Think High)",
+                "short_desc": i18n.tr("Gemini Web · 4 Carbon (Deep Think High) — 切换当前会话走轻量 Subagent 省配额转发"),
             },
             {
                 "slug": "neon",
                 "model_arg": "neon",
-                "effort": "max",
+                "effort": "high",
                 "display": "4 Neon",
-                "menu_label": "Gemini Web · 4 Neon (Extra High)",
-                "short_desc": i18n.tr("Gemini Web · 4 Neon (Extra High) — 切换当前会话走轻量 Subagent 省配额转发"),
+                "menu_label": "Gemini Web · 4 Neon (Deep Think High)",
+                "short_desc": i18n.tr("Gemini Web · 4 Neon (Deep Think High) — 切换当前会话走轻量 Subagent 省配额转发"),
             },
             {
                 "slug": "hydrogen",
                 "model_arg": "hydrogen",
-                "effort": "auto",
+                "effort": "high",
                 "display": "4 Hydrogen",
-                "menu_label": "Gemini Web · 4 Hydrogen (Fast)",
-                "short_desc": i18n.tr("Gemini Web · 4 Hydrogen (Fast) — 切换当前会话走轻量 Subagent 省配额转发"),
+                "menu_label": "Gemini Web · 4 Hydrogen (Fast High)",
+                "short_desc": i18n.tr("Gemini Web · 4 Hydrogen (Fast High) — 切换当前会话走轻量 Subagent 省配额转发"),
             },
         ]
     return presets

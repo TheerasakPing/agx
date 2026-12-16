@@ -560,8 +560,10 @@ EFFORT_SPECS: dict[str, tuple[str, int]] = {
     "medium": ("THINKING_LEVEL_MEDIUM", 4),
     "high": ("THINKING_LEVEL_EXTENDED", 2),
     "extended": ("THINKING_LEVEL_EXTENDED", 2),
-    "max": ("THINKING_LEVEL_DEEP_THINK", 3),
-    "xhigh": ("THINKING_LEVEL_DEEP_THINK", 3),
+    # 实测 Google 服务端对 THINKING_LEVEL_DEEP_THINK(3) 会静默降级为 STANDARD(1)，
+    # THINKING_LEVEL_EXTENDED(2) 才是 Carbon/Neon/Hydrogen 全系实际生效的最高深度思考档。
+    "max": ("THINKING_LEVEL_EXTENDED", 2),
+    "xhigh": ("THINKING_LEVEL_EXTENDED", 2),
     "deep": ("THINKING_LEVEL_DEEP_THINK", 3),
     "deep-think": ("THINKING_LEVEL_DEEP_THINK", 3),
 }
@@ -572,11 +574,12 @@ EFFORT_ENUM_TO_INT: dict[str, int] = {
 BUILTIN_DEFAULTS: dict[str, str] = {
     "model": "auto-best",
     "mode_id": "",
-    "effort": "auto-best",
-    "mode": "http",
+    "effort": "high",
+    "mode": "webchannel",
     "feature_mode": "auto",
     "routing_variant_id": "",
 }
+MAX_WEBCHANNEL_RECONNECTS = 30
 
 
 class AnsiPalette:
@@ -2508,16 +2511,16 @@ def pick_best_account_model(state: dict[str, Any] | None = None) -> tuple[str, s
     st = state if isinstance(state, dict) else {}
     avail = st.get("available_models")
     if not isinstance(avail, list) or not avail:
-        return "auto", "auto"
+        return "auto", "high"
     tier_order: tuple[tuple[str, str, str], ...] = (
-        ("MODE_CATEGORY_ULTRA", "ultra", "max"),
-        ("MODE_CATEGORY_PRO", "pro", "max"),
+        ("MODE_CATEGORY_ULTRA", "ultra", "high"),
+        ("MODE_CATEGORY_PRO", "pro", "high"),
         ("MODE_CATEGORY_THINKING", "thinking", "high"),
         ("MODE_CATEGORY_FAST_DYNAMIC_THINKING", "fast-dynamic", "high"),
-        ("MODE_CATEGORY_FLASH_PLUS", "flash-plus", "auto"),
-        ("MODE_CATEGORY_FAST", "fast", "auto"),
-        ("MODE_CATEGORY_FLASH_LITE", "flash-lite", "auto"),
-        ("MODE_CATEGORY_AUTO", "auto", "auto"),
+        ("MODE_CATEGORY_FLASH_PLUS", "flash-plus", "high"),
+        ("MODE_CATEGORY_FAST", "fast", "high"),
+        ("MODE_CATEGORY_FLASH_LITE", "flash-lite", "high"),
+        ("MODE_CATEGORY_AUTO", "auto", "high"),
     )
     for cat_enum, fallback_alias, rec_effort in tier_order:
         for rec in avail:
@@ -2530,8 +2533,8 @@ def pick_best_account_model(state: dict[str, Any] | None = None) -> tuple[str, s
     first = next((r for r in avail if isinstance(r, dict)), None)
     if first:
         aliases = model_short_aliases(first)
-        return (aliases[0] if aliases else (str(first.get("id") or "auto"))), "auto"
-    return "auto", "auto"
+        return (aliases[0] if aliases else (str(first.get("id") or "auto"))), "high"
+    return "auto", "high"
 
 
 def _normalize_feature_mode_key(raw_feature: str | None, state: dict[str, Any] | None = None) -> str:
@@ -2588,6 +2591,27 @@ def get_effective_defaults(state: dict[str, Any]) -> dict[str, str]:
     if merged["feature_mode"] not in FEATURE_MODE_MAP:
         merged["feature_mode"] = "remy" if bool(state.get("agent_supported", True)) else "chat"
     return merged
+
+
+def resolve_effective_transport(
+    explicit_transport: str | None,
+    defaults: dict[str, str],
+    cookie_str: str = "",
+) -> str:
+    """解析实际生效的上游传输通道（默认 webchannel 以完整保留 Carbon/Neon 路由；未显式指定且缺签名键时平滑回退 http）。"""
+    raw_exp = str(explicit_transport or "").strip().lower()
+    if raw_exp in ("http", "webchannel"):
+        return raw_exp
+    cand = str(defaults.get("mode") or BUILTIN_DEFAULTS["mode"] or "webchannel").strip().lower()
+    if cand not in ("http", "webchannel"):
+        cand = "webchannel"
+    if cand == "webchannel":
+        if not cookie_str:
+            return "http"
+        health = check_cookie_health(cookie_to_dict(cookie_str))
+        if not health.get("signing_ok"):
+            return "http"
+    return cand
 
 
 _TRANSIENT_RUNTIME_STATE_KEYS = frozenset({
@@ -4829,6 +4853,8 @@ def summary_is_failure(summary: dict[str, Any], http_status: str = "") -> bool:
     phases = summary.get("phases", [])
     if summary.get("errors"):
         return True
+    if phases and phases[-1] not in TERMINAL_PHASES:
+        return True
     if phases and phases[-1] == "FAILED":
         return True
     return False
@@ -5560,8 +5586,9 @@ def chat_webchannel_mode(
         effort_label=str(meta.get("effort_input") or "auto"),
     )
 
-    def _consume_frames(frames: list[Any]) -> None:
+    def _consume_frames(frames: list[Any]) -> bool:
         nonlocal last_aid, saw_terminal
+        got_business_event = False
         for frame in frames:
             if not isinstance(frame, list):
                 continue
@@ -5578,12 +5605,14 @@ def chat_webchannel_mode(
                         continue
                     if "complete" in msg:
                         saw_terminal = True
+                        got_business_event = True
                     sess_resp = msg.get("sessionResponse")
                     if isinstance(sess_resp, dict) and (
                         sess_resp.get("disconnectConfirmed") is not None
                         or sess_resp.get("reconnect") is not None
                     ):
                         saw_terminal = True
+                        got_business_event = True
                     event = msg.get("event")
                     if isinstance(event, dict) and isinstance(event.get("payloadJson"), str):
                         try:
@@ -5591,6 +5620,7 @@ def chat_webchannel_mode(
                         except json.JSONDecodeError:
                             continue
                         if isinstance(parsed_ev, dict):
+                            got_business_event = True
                             collected_items.append(parsed_ev)
                             live_printer.on_frame(parsed_ev)
                             if parsed_ev.get("errors") or parsed_ev.get("error"):
@@ -5599,6 +5629,7 @@ def chat_webchannel_mode(
                             gen = ev_data.get("generate") if isinstance(ev_data, dict) else None
                             if isinstance(gen, dict) and gen.get("phase") in TERMINAL_PHASES:
                                 saw_terminal = True
+        return got_business_event
 
     sid = ""
     try:
@@ -5616,10 +5647,19 @@ def chat_webchannel_mode(
         gsid_match = re.search(r"^x-http-session-id:\s*([^\r\n]+)", handshake, re.I | re.M)
         sid_match = re.search(r'"c","([^"]+)"', handshake)
         if not gsid_match or not sid_match:
+            hs_status_match = re.search(r"^HTTP/\S+\s+(\d{3})\b", handshake, re.M)
+            hs_status = hs_status_match.group(1) if hs_status_match else "502"
+            if hs_status == "200":
+                hs_status = "502"
             live_printer.finish()
-            print(i18n.tr(f"WebChannel 握手失败，响应摘要:\n{handshake[:500]}"), file=sys.stderr)
+            err_msg = i18n.tr(f"WebChannel 握手失败，响应摘要:\n{handshake[:500]}")
+            print(err_msg, file=sys.stderr)
             if result_out is not None:
-                result_out["failed"] = True
+                result_out.update({
+                    "failed": True,
+                    "http_status": hs_status,
+                    "summary": {"errors": [{"code": int(hs_status) if hs_status.isdigit() else 502, "message": err_msg}], "text": "", "thoughts": []},
+                })
             return 1
 
         gsid = gsid_match.group(1).strip()
@@ -5627,103 +5667,146 @@ def chat_webchannel_mode(
         gsid_q = urllib.parse.quote(gsid, safe="")
         sid_q = urllib.parse.quote(sid, safe="")
 
-        back_url = (
-            f"{endpoint}?gsessionid={gsid_q}&VER=8&RID=rpc&SID={sid_q}"
-            f"&AID=0&CI=0&TYPE=xmlhttp&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
-        )
-
         with tempfile.TemporaryDirectory(prefix="agx_wc_") as tmpdir:
             os.chmod(tmpdir, 0o700)
             wc_idle_to = max(1, int(args.timeout or _get_effective_stream_timeout()))
-            back_cfg = _build_curl_config(
-                url=back_url,
-                method="GET",
-                headers=base_headers,
-                connect_timeout=min(_get_effective_connect_timeout(), wc_idle_to),
-                max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
-            )
-            back_cfg_path = _write_temp_secret_bytes(Path(tmpdir), "back.cfg", back_cfg.encode("utf-8"))
-            proc = subprocess.Popen(
-                ["curl", "-sS", "-N", "-K", str(back_cfg_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-            )
+            wall_deadline = turn_t0 + max(float(wc_idle_to) * 4.0, float(MAX_STREAM_WALL_TIME))
+            idle_deadline = time.monotonic() + float(wc_idle_to)
+            sent_forward = False
+            consecutive_empty_eof = 0
+            cur_proc: subprocess.Popen[bytes] | None = None
             selector: Any = None
             try:
-                if interactive:
-                    live_printer.on_tick()
-                time.sleep(0.35)
-
-                forward_url = (
-                    f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
-                    f"&RID={base_rid + 1}&AID={last_aid}&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
-                )
-                post_body = (
-                    "count=2&ofs=0"
-                    f"&req0___data__={urllib.parse.quote(req0, safe='')}"
-                    f"&req1___data__={urllib.parse.quote(req1, safe='')}"
-                )
-                if interactive:
-                    live_printer.on_tick()
-                fwd_status, _, fwd_body = run_curl_request(
-                    url=forward_url,
-                    method="POST",
-                    headers=form_headers,
-                    body=post_body,
-                    timeout=20,
-                    with_meta=True,
-                )
-                if fwd_status and fwd_status != "200":
-                    live_printer.finish()
-                    print(
-                        i18n.tr(f"WebChannel 上行消息发送失败 (HTTP {fwd_status}): {fwd_body[:300]}"),
-                        file=sys.stderr,
+                for back_attempt in range(MAX_WEBCHANNEL_RECONNECTS):
+                    if saw_terminal or timed_out or interrupted:
+                        break
+                    back_url = (
+                        f"{endpoint}?gsessionid={gsid_q}&VER=8&RID=rpc&SID={sid_q}"
+                        f"&AID={last_aid}&CI=0&TYPE=xmlhttp&%24httpHeaders={encoded_auth_hdrs}&t={back_attempt + 1}{authuser_qs}"
                     )
-                    if result_out is not None:
-                        result_out["failed"] = True
-                    return 1
+                    back_cfg = _build_curl_config(
+                        url=back_url,
+                        method="GET",
+                        headers=base_headers,
+                        connect_timeout=min(_get_effective_connect_timeout(), wc_idle_to),
+                        max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
+                    )
+                    back_cfg_path = _write_temp_secret_bytes(Path(tmpdir), f"back_{back_attempt}.cfg", back_cfg.encode("utf-8"))
+                    cur_proc = subprocess.Popen(
+                        ["curl", "-sS", "-N", "-K", str(back_cfg_path)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        bufsize=0,
+                    )
+                    if not sent_forward:
+                        if interactive:
+                            live_printer.on_tick()
+                        time.sleep(0.35)
 
-                assert proc.stdout is not None
-                fd = proc.stdout.fileno()
-                selector = _pipe_selector(fd)
-                deadline = time.monotonic() + wc_idle_to
+                        forward_url = (
+                            f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
+                            f"&RID={base_rid + 1}&AID={last_aid}&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+                        )
+                        post_body = (
+                            "count=2&ofs=0"
+                            f"&req0___data__={urllib.parse.quote(req0, safe='')}"
+                            f"&req1___data__={urllib.parse.quote(req1, safe='')}"
+                        )
+                        if interactive:
+                            live_printer.on_tick()
+                        fwd_status, _, fwd_body = run_curl_request(
+                            url=forward_url,
+                            method="POST",
+                            headers=form_headers,
+                            body=post_body,
+                            timeout=20,
+                            with_meta=True,
+                        )
+                        if fwd_status and fwd_status != "200":
+                            live_printer.finish()
+                            err_msg = i18n.tr(f"WebChannel 上行消息发送失败 (HTTP {fwd_status}): {fwd_body[:300]}")
+                            print(err_msg, file=sys.stderr)
+                            if result_out is not None:
+                                result_out.update({
+                                    "failed": True,
+                                    "http_status": fwd_status,
+                                    "summary": {"errors": [{"code": int(fwd_status) if fwd_status.isdigit() else 502, "message": err_msg}], "text": "", "thoughts": []},
+                                })
+                            return 1
+                        sent_forward = True
+                        idle_deadline = time.monotonic() + float(wc_idle_to)
 
-                while True:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        if not saw_terminal:
-                            timed_out = True
-                        break
-                    live_printer.on_tick()
-                    sel_timeout = max(0.05, min(0.12 if live_printer.spinner_enabled else 0.5, rem))
-                    events = selector.select(timeout=sel_timeout)
-                    if not events:
-                        if saw_terminal or proc.poll() is not None:
+                    assert cur_proc.stdout is not None
+                    fd = cur_proc.stdout.fileno()
+                    selector = _pipe_selector(fd)
+                    attempt_bytes = 0
+                    utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    buf = ""
+
+                    while True:
+                        now_m = time.monotonic()
+                        rem = min(idle_deadline, wall_deadline) - now_m
+                        if rem <= 0:
+                            if not saw_terminal:
+                                timed_out = True
                             break
-                        continue
+                        live_printer.on_tick()
+                        sel_timeout = max(0.05, min(0.12 if live_printer.spinner_enabled else 0.5, rem))
+                        events = selector.select(timeout=sel_timeout)
+                        if not events:
+                            if saw_terminal or cur_proc.poll() is not None:
+                                break
+                            continue
 
-                    chunk = os.read(fd, 65536)
-                    if not chunk:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        attempt_bytes += len(chunk)
+                        text_chunk = utf8_decoder.decode(chunk, final=False)
+                        raw_chunks.append(text_chunk)
+                        buf += text_chunk
+
+                        frames, buf = parse_webchannel_frames(buf)
+                        if _consume_frames(frames) and not saw_terminal:
+                            idle_deadline = time.monotonic() + float(wc_idle_to)
+                        if saw_terminal:
+                            idle_deadline = min(idle_deadline, time.monotonic() + 0.35)
+
+                    tail = utf8_decoder.decode(b"", final=True)
+                    if tail:
+                        raw_chunks.append(tail)
+                        buf += tail
+                    if buf.strip():
+                        rem_frames, buf = parse_webchannel_frames(buf)
+                        if _consume_frames(rem_frames) and not saw_terminal:
+                            idle_deadline = time.monotonic() + float(wc_idle_to)
+
+                    selector.close()
+                    selector = None
+                    if cur_proc.poll() is None:
+                        cur_proc.terminate()
+                        try:
+                            cur_proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            cur_proc.kill()
+                            cur_proc.wait(timeout=2)
+                    rc_back = cur_proc.returncode
+                    cur_proc = None
+                    if rc_back == 28 and not saw_terminal:
+                        timed_out = True
                         break
-                    if not saw_terminal:
-                        deadline = time.monotonic() + wc_idle_to
-                    text_chunk = utf8_decoder.decode(chunk, final=False)
-                    raw_chunks.append(text_chunk)
-                    buf += text_chunk
-
-                    frames, buf = parse_webchannel_frames(buf)
-                    _consume_frames(frames)
-                    if saw_terminal:
-                        deadline = min(deadline, time.monotonic() + 0.35)
-
-                tail = utf8_decoder.decode(b"", final=True)
-                if tail:
-                    raw_chunks.append(tail)
-                    buf += tail
-                if buf.strip():
-                    rem_frames, buf = parse_webchannel_frames(buf)
-                    _consume_frames(rem_frames)
+                    if saw_terminal or timed_out:
+                        break
+                    if time.monotonic() >= min(idle_deadline, wall_deadline):
+                        timed_out = True
+                        break
+                    if attempt_bytes > 0:
+                        consecutive_empty_eof = 0
+                    else:
+                        consecutive_empty_eof += 1
+                        if consecutive_empty_eof >= 2:
+                            break
+                        time.sleep(0.25)
             finally:
                 if selector is not None:
                     selector.close()
@@ -5741,14 +5824,14 @@ def chat_webchannel_mode(
                     )
                 except Exception:
                     pass
-                if proc.poll() is None:
-                    proc.terminate()
+                if cur_proc is not None and cur_proc.poll() is None:
+                    cur_proc.terminate()
                     try:
-                        proc.wait(timeout=2)
+                        cur_proc.wait(timeout=2)
                     except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=2)
-                if proc.returncode == 28 and not saw_terminal:
+                        cur_proc.kill()
+                        cur_proc.wait(timeout=2)
+                if cur_proc is not None and cur_proc.returncode == 28 and not saw_terminal:
                     timed_out = True
     except KeyboardInterrupt:
         interrupted = True
@@ -5991,9 +6074,7 @@ def stream_gemini_turn(
 
     local_state = dict(state)
     defaults = get_effective_defaults(local_state)
-    channel = (transport or defaults["mode"] or "http").strip().lower()
-    if channel not in ("http", "webchannel"):
-        channel = "http"
+    channel = resolve_effective_transport(transport, defaults, cookie_str)
 
     turn_args = argparse.Namespace(
         model=model,
@@ -6255,7 +6336,7 @@ def stream_gemini_turn(
         {
             "start": {
                 "subscriptionId": "1",
-                "persistedQueryId": _get_effective_gql_signature(state),
+                "persistedQueryId": _get_effective_gql_signature(local_state),
                 "operationName": _get_effective_gql_operation(),
                 "variablesJson": json.dumps(variables, ensure_ascii=False, separators=(",", ":")),
             }
@@ -6275,277 +6356,9 @@ def stream_gemini_turn(
         base_headers.append(f"Cookie: {cookie_str}")
     form_headers = base_headers + ["Content-Type: application/x-www-form-urlencoded"]
 
-    collected_items: list[dict[str, Any]] = []
-    raw_chunks: list[str] = []
-    saw_terminal = False
-    timed_out = False
-    cancelled = False
-    last_aid = 0
-    buf = ""
-    utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    stderr_text = ""
-
-    def _consume_frames(frames: list[Any]) -> None:
-        nonlocal last_aid, saw_terminal, cancelled
-        for frame in frames:
-            if not isinstance(frame, list):
-                continue
-            for entry in frame:
-                if not (isinstance(entry, list) and len(entry) >= 2):
-                    continue
-                if isinstance(entry[0], int) and entry[0] > last_aid:
-                    last_aid = entry[0]
-                payload = entry[1]
-                if not isinstance(payload, list):
-                    continue
-                for msg in payload:
-                    if not isinstance(msg, dict):
-                        continue
-                    if "complete" in msg:
-                        saw_terminal = True
-                    sess_resp = msg.get("sessionResponse")
-                    if isinstance(sess_resp, dict) and (
-                        sess_resp.get("disconnectConfirmed") is not None
-                        or sess_resp.get("reconnect") is not None
-                    ):
-                        saw_terminal = True
-                    event = msg.get("event")
-                    if isinstance(event, dict) and isinstance(event.get("payloadJson"), str):
-                        try:
-                            parsed_ev = json.loads(event["payloadJson"])
-                        except json.JSONDecodeError:
-                            continue
-                        if isinstance(parsed_ev, dict):
-                            collected_items.append(parsed_ev)
-                            snap_ev = extract_frame_snapshot(parsed_ev)
-                            speed_tracker.observe_snapshot(snap_ev)
-                            if on_frame is not None:
-                                on_frame(snap_ev, parsed_ev)
-                                if cancel_event is not None and cancel_event.is_set():
-                                    cancelled = True
-                                    return
-                            if parsed_ev.get("errors") or parsed_ev.get("error"):
-                                saw_terminal = True
-                            ev_data = parsed_ev.get("data")
-                            gen = ev_data.get("generate") if isinstance(ev_data, dict) else None
-                            if isinstance(gen, dict) and gen.get("phase") in TERMINAL_PHASES:
-                                saw_terminal = True
-
-    try:
-        _, _, handshake = run_curl_request(
-            url=handshake_url,
-            method="POST",
-            headers=form_headers,
-            body="count=0",
-            include_headers=True,
-            timeout=20,
-            with_meta=False,
-        )
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "ok": False,
-            "http_status": "502",
-            "summary": {},
-            "meta": meta,
-            "elapsed": max(0.0, time.monotonic() - turn_t0),
-            "timed_out": False,
-            "cancelled": False,
-            "stderr_text": i18n.tr(f"WebChannel 握手网络异常: {exc}"),
-            "raw_preview": str(exc)[:600],
-            "channel": "webchannel",
-        }
-    gsid_match = re.search(r"^x-http-session-id:\s*([^\r\n]+)", handshake, re.I | re.M)
-    sid_match = re.search(r'"c","([^"]+)"', handshake)
-    if not gsid_match or not sid_match:
-        hs_status_match = re.search(r"^HTTP/\S+\s+(\d{3})\b", handshake, re.M)
-        hs_status = hs_status_match.group(1) if hs_status_match else "502"
-        if hs_status == "200":
-            hs_status = "502"
-        return {
-            "ok": False,
-            "http_status": hs_status,
-            "summary": {},
-            "meta": meta,
-            "elapsed": max(0.0, time.monotonic() - turn_t0),
-            "timed_out": False,
-            "cancelled": False,
-            "stderr_text": i18n.tr(f"WebChannel 握手失败: {handshake[:300]}"),
-            "raw_preview": handshake[:600],
-            "channel": "webchannel",
-        }
-
-    gsid = gsid_match.group(1).strip()
-    sid = sid_match.group(1).strip()
-    gsid_q = urllib.parse.quote(gsid, safe="")
-    sid_q = urllib.parse.quote(sid, safe="")
-    back_url = (
-        f"{endpoint}?gsessionid={gsid_q}&VER=8&RID=rpc&SID={sid_q}"
-        f"&AID=0&CI=0&TYPE=xmlhttp&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
-    )
-
-    with tempfile.TemporaryDirectory(prefix="agx_wc_stream_") as tmpdir:
-        os.chmod(tmpdir, 0o700)
-        wc_idle_to = eff_stream_to
-        back_cfg = _build_curl_config(
-            url=back_url,
-            method="GET",
-            headers=base_headers,
-            connect_timeout=min(_get_effective_connect_timeout(), wc_idle_to),
-            max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
-        )
-        back_cfg_path = _write_temp_secret_bytes(Path(tmpdir), "back.cfg", back_cfg.encode("utf-8"))
-        proc = subprocess.Popen(
-            ["curl", "-sS", "-N", "-K", str(back_cfg_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-        )
-        selector: Any = None
-        try:
-            if cancel_event is not None:
-                cancel_event.wait(0.15)
-            else:
-                time.sleep(0.15)
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-            else:
-                forward_url = (
-                    f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
-                    f"&RID={base_rid + 1}&AID={last_aid}&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
-                )
-                post_body = (
-                    "count=2&ofs=0"
-                    f"&req0___data__={urllib.parse.quote(req0, safe='')}"
-                    f"&req1___data__={urllib.parse.quote(req1, safe='')}"
-                )
-                try:
-                    fwd_status, _, fwd_body = run_curl_request(
-                        url=forward_url,
-                        method="POST",
-                        headers=form_headers,
-                        body=post_body,
-                        timeout=20,
-                        with_meta=True,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    return {
-                        "ok": False,
-                        "http_status": "502",
-                        "summary": {},
-                        "meta": meta,
-                        "elapsed": max(0.0, time.monotonic() - turn_t0),
-                        "timed_out": False,
-                        "cancelled": False,
-                        "stderr_text": i18n.tr(f"WebChannel 上行发送异常: {exc}"),
-                        "raw_preview": str(exc)[:600],
-                        "channel": "webchannel",
-                    }
-                if fwd_status and fwd_status != "200":
-                    return {
-                        "ok": False,
-                        "http_status": fwd_status,
-                        "summary": {},
-                        "meta": meta,
-                        "elapsed": max(0.0, time.monotonic() - turn_t0),
-                        "timed_out": False,
-                        "cancelled": False,
-                        "stderr_text": i18n.tr(f"WebChannel 上行发送失败 (HTTP {fwd_status}): {fwd_body[:300]}"),
-                        "raw_preview": fwd_body[:600],
-                        "channel": "webchannel",
-                    }
-
-                assert proc.stdout is not None
-                fd = proc.stdout.fileno()
-                selector = _pipe_selector(fd)
-                eff_wc_idle = min(float(wc_idle_to), max(0.2, float(stall_timeout))) if stall_timeout is not None else float(wc_idle_to)
-                deadline = time.monotonic() + eff_wc_idle
-
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        cancelled = True
-                        break
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        if not saw_terminal:
-                            timed_out = True
-                        break
-                    events = selector.select(timeout=max(0.05, min(0.08, rem)))
-                    if not events:
-                        if saw_terminal or proc.poll() is not None:
-                            break
-                        continue
-                    chunk = os.read(fd, 65536)
-                    if not chunk:
-                        break
-                    if not saw_terminal:
-                        deadline = time.monotonic() + eff_wc_idle
-                    text_chunk = utf8_decoder.decode(chunk, final=False)
-                    raw_chunks.append(text_chunk)
-                    buf += text_chunk
-                    frames, buf = parse_webchannel_frames(buf)
-                    _consume_frames(frames)
-                    if cancelled:
-                        break
-                    if saw_terminal:
-                        deadline = min(deadline, time.monotonic() + 0.35)
-
-                if not cancelled:
-                    tail = utf8_decoder.decode(b"", final=True)
-                    if tail:
-                        raw_chunks.append(tail)
-                        buf += tail
-                    if buf.strip():
-                        rem_frames, buf = parse_webchannel_frames(buf)
-                        _consume_frames(rem_frames)
-        finally:
-            if selector is not None:
-                selector.close()
-            term_url = (
-                f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
-                f"&RID={base_rid + 2}&AID={last_aid}&TYPE=terminate&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
-            )
-            try:
-                run_curl_request(url=term_url, method="POST", headers=base_headers, timeout=5, with_meta=False)
-            except Exception:
-                pass
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2)
-            if proc.stderr is not None:
-                stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
-            if proc.returncode == 28 and not saw_terminal and not cancelled:
-                timed_out = True
-
-    summary = summarize_graphql_items(collected_items, local_state, persist_conversation=persist_conversation) if collected_items else {}
-    if summary and not cancelled:
-        try:
-            import interactive_support as _isup
-
-            summary = _isup.hydrate_summary_interactive_prompts(
-                summary, local_state, cookie_str, persist_conversation=persist_conversation
-            )
-        except Exception:  # noqa: BLE001
-            pass
-    if summary:
-        speed_tracker.finalize_with_text(str(summary.get("text") or ""))
-        summary["telemetry"] = speed_tracker.snapshot(finished=True)
-    if persist_conversation and "last_conversation" in local_state:
-        state["last_conversation"] = local_state["last_conversation"]
-    elapsed = max(0.0, time.monotonic() - turn_t0)
-    failed = bool(cancelled or timed_out or not collected_items or summary_is_failure(summary))
-    if (
-        failed
-        and not cancelled
-        and not timed_out
-        and not _chrome_retried
-        and not allow_unauth
-        and not (summary.get("text") or "").strip()
-        and _has_auth_expiry_error(summary, "200" if collected_items else "")
-    ):
+    def _retry_wc_after_auth_refresh() -> dict[str, Any] | None:
+        if _chrome_retried or allow_unauth or (cancel_event is not None and cancel_event.is_set()):
+            return None
         try:
             slot_cf = Path(str(local_state["_cookie_file"])).expanduser() if local_state.get("_cookie_file") else None
             slot_sf = Path(str(local_state["_state_file"])).expanduser() if local_state.get("_state_file") else None
@@ -6591,7 +6404,356 @@ def stream_gemini_turn(
                     _chrome_retried=True,
                 )
         except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    collected_items: list[dict[str, Any]] = []
+    raw_chunks: list[str] = []
+    saw_terminal = False
+    timed_out = False
+    cancelled = False
+    last_aid = 0
+    stderr_text = ""
+
+    def _consume_frames(frames: list[Any]) -> bool:
+        nonlocal last_aid, saw_terminal, cancelled
+        got_business_event = False
+        for frame in frames:
+            if not isinstance(frame, list):
+                continue
+            for entry in frame:
+                if not (isinstance(entry, list) and len(entry) >= 2):
+                    continue
+                if isinstance(entry[0], int) and entry[0] > last_aid:
+                    last_aid = entry[0]
+                payload = entry[1]
+                if not isinstance(payload, list):
+                    continue
+                for msg in payload:
+                    if not isinstance(msg, dict):
+                        continue
+                    if "complete" in msg:
+                        saw_terminal = True
+                        got_business_event = True
+                    sess_resp = msg.get("sessionResponse")
+                    if isinstance(sess_resp, dict) and (
+                        sess_resp.get("disconnectConfirmed") is not None
+                        or sess_resp.get("reconnect") is not None
+                    ):
+                        saw_terminal = True
+                        got_business_event = True
+                    event = msg.get("event")
+                    if isinstance(event, dict) and isinstance(event.get("payloadJson"), str):
+                        try:
+                            parsed_ev = json.loads(event["payloadJson"])
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(parsed_ev, dict):
+                            got_business_event = True
+                            collected_items.append(parsed_ev)
+                            snap_ev = extract_frame_snapshot(parsed_ev)
+                            speed_tracker.observe_snapshot(snap_ev)
+                            if on_frame is not None:
+                                on_frame(snap_ev, parsed_ev)
+                                if cancel_event is not None and cancel_event.is_set():
+                                    cancelled = True
+                                    return got_business_event
+                            if parsed_ev.get("errors") or parsed_ev.get("error"):
+                                saw_terminal = True
+                            ev_data = parsed_ev.get("data")
+                            gen = ev_data.get("generate") if isinstance(ev_data, dict) else None
+                            if isinstance(gen, dict) and gen.get("phase") in TERMINAL_PHASES:
+                                saw_terminal = True
+        return got_business_event
+
+    try:
+        _, _, handshake = run_curl_request(
+            url=handshake_url,
+            method="POST",
+            headers=form_headers,
+            body="count=0",
+            include_headers=True,
+            timeout=20,
+            with_meta=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "http_status": "502",
+            "summary": {},
+            "meta": meta,
+            "elapsed": max(0.0, time.monotonic() - turn_t0),
+            "timed_out": False,
+            "cancelled": False,
+            "stderr_text": i18n.tr(f"WebChannel 握手网络异常: {exc}"),
+            "raw_preview": str(exc)[:600],
+            "channel": "webchannel",
+        }
+    gsid_match = re.search(r"^x-http-session-id:\s*([^\r\n]+)", handshake, re.I | re.M)
+    sid_match = re.search(r'"c","([^"]+)"', handshake)
+    if not gsid_match or not sid_match:
+        hs_status_match = re.search(r"^HTTP/\S+\s+(\d{3})\b", handshake, re.M)
+        hs_status = hs_status_match.group(1) if hs_status_match else "502"
+        if hs_status == "200":
+            hs_status = "502"
+        if hs_status in ("401", "403"):
+            retried_res = _retry_wc_after_auth_refresh()
+            if retried_res is not None:
+                return retried_res
+        return {
+            "ok": False,
+            "http_status": hs_status,
+            "summary": {},
+            "meta": meta,
+            "elapsed": max(0.0, time.monotonic() - turn_t0),
+            "timed_out": False,
+            "cancelled": False,
+            "stderr_text": i18n.tr(f"WebChannel 握手失败: {handshake[:300]}"),
+            "raw_preview": handshake[:600],
+            "channel": "webchannel",
+        }
+
+    gsid = gsid_match.group(1).strip()
+    sid = sid_match.group(1).strip()
+    gsid_q = urllib.parse.quote(gsid, safe="")
+    sid_q = urllib.parse.quote(sid, safe="")
+
+    with tempfile.TemporaryDirectory(prefix="agx_wc_stream_") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        wc_idle_to = eff_stream_to
+        eff_wc_idle = min(float(wc_idle_to), max(0.2, float(stall_timeout))) if stall_timeout is not None else float(wc_idle_to)
+        wall_deadline = turn_t0 + max(float(wc_idle_to) * 4.0, float(MAX_STREAM_WALL_TIME))
+        idle_deadline = time.monotonic() + eff_wc_idle
+        sent_forward = False
+        consecutive_empty_eof = 0
+        cur_proc: subprocess.Popen[bytes] | None = None
+        selector: Any = None
+        try:
+            for back_attempt in range(MAX_WEBCHANNEL_RECONNECTS):
+                if saw_terminal or cancelled or timed_out:
+                    break
+                back_url = (
+                    f"{endpoint}?gsessionid={gsid_q}&VER=8&RID=rpc&SID={sid_q}"
+                    f"&AID={last_aid}&CI=0&TYPE=xmlhttp&%24httpHeaders={encoded_auth_hdrs}&t={back_attempt + 1}{authuser_qs}"
+                )
+                back_cfg = _build_curl_config(
+                    url=back_url,
+                    method="GET",
+                    headers=base_headers,
+                    connect_timeout=min(_get_effective_connect_timeout(), wc_idle_to),
+                    max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
+                )
+                back_cfg_path = _write_temp_secret_bytes(Path(tmpdir), f"back_{back_attempt}.cfg", back_cfg.encode("utf-8"))
+                cur_proc = subprocess.Popen(
+                    ["curl", "-sS", "-N", "-K", str(back_cfg_path)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                )
+                if not sent_forward:
+                    if cancel_event is not None:
+                        cancel_event.wait(0.15)
+                    else:
+                        time.sleep(0.15)
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    forward_url = (
+                        f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
+                        f"&RID={base_rid + 1}&AID={last_aid}&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+                    )
+                    post_body = (
+                        "count=2&ofs=0"
+                        f"&req0___data__={urllib.parse.quote(req0, safe='')}"
+                        f"&req1___data__={urllib.parse.quote(req1, safe='')}"
+                    )
+                    try:
+                        fwd_status, _, fwd_body = run_curl_request(
+                            url=forward_url,
+                            method="POST",
+                            headers=form_headers,
+                            body=post_body,
+                            timeout=20,
+                            with_meta=True,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        return {
+                            "ok": False,
+                            "http_status": "502",
+                            "summary": {},
+                            "meta": meta,
+                            "elapsed": max(0.0, time.monotonic() - turn_t0),
+                            "timed_out": False,
+                            "cancelled": False,
+                            "stderr_text": i18n.tr(f"WebChannel 上行发送异常: {exc}"),
+                            "raw_preview": str(exc)[:600],
+                            "channel": "webchannel",
+                        }
+                    if fwd_status and fwd_status != "200":
+                        if fwd_status in ("401", "403"):
+                            retried_res = _retry_wc_after_auth_refresh()
+                            if retried_res is not None:
+                                return retried_res
+                        return {
+                            "ok": False,
+                            "http_status": fwd_status,
+                            "summary": {},
+                            "meta": meta,
+                            "elapsed": max(0.0, time.monotonic() - turn_t0),
+                            "timed_out": False,
+                            "cancelled": False,
+                            "stderr_text": i18n.tr(f"WebChannel 上行发送失败 (HTTP {fwd_status}): {fwd_body[:300]}"),
+                            "raw_preview": fwd_body[:600],
+                            "channel": "webchannel",
+                        }
+                    sent_forward = True
+                    idle_deadline = time.monotonic() + eff_wc_idle
+
+                assert cur_proc.stdout is not None
+                fd = cur_proc.stdout.fileno()
+                selector = _pipe_selector(fd)
+                attempt_bytes = 0
+                utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                buf = ""
+
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    rem = min(idle_deadline, wall_deadline) - time.monotonic()
+                    if rem <= 0:
+                        if not saw_terminal:
+                            timed_out = True
+                        break
+                    events = selector.select(timeout=max(0.05, min(0.08, rem)))
+                    if not events:
+                        if saw_terminal or cur_proc.poll() is not None:
+                            break
+                        continue
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    attempt_bytes += len(chunk)
+                    text_chunk = utf8_decoder.decode(chunk, final=False)
+                    raw_chunks.append(text_chunk)
+                    buf += text_chunk
+                    frames, buf = parse_webchannel_frames(buf)
+                    if _consume_frames(frames) and not saw_terminal:
+                        idle_deadline = time.monotonic() + eff_wc_idle
+                    if cancelled:
+                        break
+                    if saw_terminal:
+                        idle_deadline = min(idle_deadline, time.monotonic() + 0.35)
+
+                if not cancelled:
+                    tail = utf8_decoder.decode(b"", final=True)
+                    if tail:
+                        raw_chunks.append(tail)
+                        buf += tail
+                    if buf.strip():
+                        rem_frames, buf = parse_webchannel_frames(buf)
+                        if _consume_frames(rem_frames) and not saw_terminal:
+                            idle_deadline = time.monotonic() + eff_wc_idle
+
+                selector.close()
+                selector = None
+                if cur_proc.poll() is None:
+                    cur_proc.terminate()
+                    try:
+                        cur_proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        cur_proc.kill()
+                        cur_proc.wait(timeout=2)
+                if cur_proc.stderr is not None:
+                    err_part = cur_proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    if err_part:
+                        stderr_text = err_part
+                rc_back = cur_proc.returncode
+                cur_proc = None
+                if rc_back == 28 and not saw_terminal and not cancelled:
+                    timed_out = True
+                    break
+                if saw_terminal or cancelled or timed_out:
+                    break
+                if time.monotonic() >= min(idle_deadline, wall_deadline):
+                    timed_out = True
+                    break
+                if attempt_bytes > 0:
+                    consecutive_empty_eof = 0
+                else:
+                    consecutive_empty_eof += 1
+                    if consecutive_empty_eof >= 2:
+                        break
+                    if cancel_event is not None:
+                        if cancel_event.wait(0.25):
+                            cancelled = True
+                            break
+                    else:
+                        time.sleep(0.25)
+        finally:
+            if selector is not None:
+                selector.close()
+            term_url = (
+                f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
+                f"&RID={base_rid + 2}&AID={last_aid}&TYPE=terminate&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+            )
+            try:
+                run_curl_request(url=term_url, method="POST", headers=base_headers, timeout=5, with_meta=False)
+            except Exception:
+                pass
+            if cur_proc is not None:
+                if cur_proc.poll() is None:
+                    cur_proc.terminate()
+                    try:
+                        cur_proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        cur_proc.kill()
+                        cur_proc.wait(timeout=2)
+                if cur_proc.stderr is not None:
+                    err_part = cur_proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    if err_part:
+                        stderr_text = err_part
+                if cur_proc.returncode == 28 and not saw_terminal and not cancelled:
+                    timed_out = True
+
+    summary = summarize_graphql_items(collected_items, local_state, persist_conversation=persist_conversation) if collected_items else {}
+    if summary and not cancelled:
+        try:
+            import interactive_support as _isup
+
+            poll_budget = (
+                float(min(max(30, eff_stream_to), 600))
+                if (collected_items and not timed_out)
+                else 0.0
+            )
+            summary = _isup.hydrate_summary_interactive_prompts(
+                summary,
+                local_state,
+                cookie_str,
+                persist_conversation=persist_conversation,
+                wait_for_completion_seconds=poll_budget,
+                cancel_event=cancel_event,
+                on_frame=_tracked_on_frame,
+            )
+        except Exception:  # noqa: BLE001
             pass
+    if summary:
+        speed_tracker.finalize_with_text(str(summary.get("text") or ""))
+        summary["telemetry"] = speed_tracker.snapshot(finished=True)
+    if persist_conversation and "last_conversation" in local_state:
+        state["last_conversation"] = local_state["last_conversation"]
+    elapsed = max(0.0, time.monotonic() - turn_t0)
+    failed = bool(cancelled or timed_out or not collected_items or summary_is_failure(summary))
+    if (
+        failed
+        and not cancelled
+        and not timed_out
+        and not (summary.get("text") or "").strip()
+        and _has_auth_expiry_error(summary, "200" if collected_items else "")
+    ):
+        retried_res = _retry_wc_after_auth_refresh()
+        if retried_res is not None:
+            return retried_res
     return {
         "ok": not failed,
         "http_status": "200" if collected_items else "",
@@ -6710,7 +6872,7 @@ def stream_gemini_turn_pooled(
             "cancelled": False,
             "stderr_text": msg,
             "raw_preview": msg,
-            "channel": transport or "http",
+            "channel": transport or defaults.get("mode") or "webchannel",
         }
 
     last_res: dict[str, Any] = {}
@@ -7171,6 +7333,188 @@ def _sync_active_pool_slot_if_matching(cookie_str: str, state: dict[str, Any]) -
         pass
 
 
+def _format_chrome_account_label(cand: dict[str, Any], *, show_secrets: bool = False) -> str:
+    """格式化单个本机浏览器 Google 账号候选条目的可读标签。"""
+    b_name = str(cand.get("browser") or "chrome")
+    prof_id = str(cand.get("profile_id") or "Default")
+    au = str(cand.get("authuser") or "0")
+    disp = str(cand.get("display_name") or "").strip()
+    em = str(cand.get("email") or cand.get("user_name") or "").strip()
+    em_disp = mask_secret(em, show_secrets) if em else i18n.tr("(未识别邮箱)")
+    prof_part = f"{prof_id}·{disp}" if disp and disp != prof_id else prof_id
+    return f"{b_name} / {prof_part} (u/{au})  {em_disp}"
+
+
+def _prompt_select_chrome_accounts(
+    accounts: list[dict[str, Any]],
+    pal: AnsiPalette,
+    *,
+    existing_keys: set[tuple[str, str]] | None = None,
+    existing_emails: set[str] | None = None,
+    allow_multi: bool = True,
+    show_secrets: bool = False,
+    default_index: int = 0,
+    non_interactive: bool = False,
+    prompt_verb: str = "登录",
+) -> list[dict[str, Any]] | None:
+    """当本机检测到多个 Google 账号时交互选择目标账号（默认第 1 个，支持回车默认、编号单选、逗号多选或 `a` 全选；非交互直接选默认）。"""
+    if not accounts:
+        return []
+    def_idx = max(0, min(int(default_index), len(accounts) - 1))
+    if len(accounts) == 1:
+        return [accounts[0]]
+
+    ex_keys = existing_keys or set()
+    ex_emails = existing_emails or set()
+
+    def _is_in_pool(item: dict[str, Any]) -> bool:
+        em_l = str(item.get("email") or item.get("user_name") or "").strip().lower()
+        au_s = str(item.get("authuser") or "0").strip()
+        if em_l and (em_l, au_s) in ex_keys:
+            return True
+        if em_l and em_l in ex_emails:
+            return True
+        return False
+
+    if non_interactive or not sys.stdin.isatty():
+        chosen = accounts[def_idx]
+        lbl = _format_chrome_account_label(chosen, show_secrets=show_secrets)
+        print(
+            pal.meta(
+                i18n.tr(
+                    f"检测到本机 {len(accounts)} 个 Google 账号，非交互模式默认选择第 {def_idx + 1} 个: {lbl}（可用 `agx login` 交互选择或 `agx account add` 入池）。"
+                )
+            ),
+            flush=True,
+        )
+        return [chosen]
+
+    print(pal.header(i18n.tr(f"检测到本机 {len(accounts)} 个已登录 Google 账号:")), flush=True)
+    for idx, item in enumerate(accounts, start=1):
+        lbl = _format_chrome_account_label(item, show_secrets=show_secrets)
+        tags: list[str] = []
+        if idx - 1 == def_idx:
+            tags.append(pal.ok(i18n.tr("默认")))
+        if _is_in_pool(item):
+            tags.append(pal.meta(i18n.tr("已在池中")))
+        tag_s = f"  [{' · '.join(tags)}]" if tags else ""
+        num_s = pal.model(f"[{idx}]")
+        print(f"  {num_s} {lbl}{tag_s}", flush=True)
+
+    hint_multi = i18n.tr("，逗号多选如 1,2，或输入 a 全部加入多账号池") if allow_multi else ""
+    prompt_line = pal.accent(
+        i18n.tr(f"请选择要{prompt_verb}的账号 [1-{len(accounts)}]（直接回车默认选 {def_idx + 1}{hint_multi}，输入 q 取消）: ")
+    )
+
+    for _ in range(3):
+        try:
+            raw_in = input(prompt_line).strip()
+        except (EOFError, KeyboardInterrupt):
+            print("", flush=True)
+            return None
+        if not raw_in:
+            return [accounts[def_idx]]
+        low = raw_in.lower()
+        if low in ("q", "quit", "exit", "cancel"):
+            return None
+        if allow_multi and low in ("a", "all", "*"):
+            not_in_pool = [it for it in accounts if not _is_in_pool(it)]
+            return not_in_pool if not_in_pool else list(accounts)
+
+        tokens = [t.strip() for t in re.split(r"[\s,，]+", raw_in) if t.strip()]
+        if not allow_multi and len(tokens) > 1:
+            print(pal.warn(i18n.tr("当前模式仅支持选择 1 个账号，请输入单个编号。")), flush=True)
+            continue
+        picked_indices: list[int] = []
+        valid = True
+        for tok in tokens:
+            if not tok.isdigit():
+                valid = False
+                break
+            num = int(tok)
+            if not (1 <= num <= len(accounts)):
+                valid = False
+                break
+            if (num - 1) not in picked_indices:
+                picked_indices.append(num - 1)
+        if valid and picked_indices:
+            return [accounts[i] for i in picked_indices]
+        print(pal.warn(i18n.tr(f"输入无效 `{raw_in}`，请输入 1-{len(accounts)} 之间的编号或直接回车。")), flush=True)
+
+    print(pal.meta(i18n.tr(f"未收到有效选择，自动使用默认第 {def_idx + 1} 个账号。")), flush=True)
+    return [accounts[def_idx]]
+
+
+def _sync_selected_chrome_accounts_into_pool(
+    selected: list[dict[str, Any]],
+    *,
+    pal: AnsiPalette,
+    cfg_auto_refresh: bool,
+    show_secrets: bool,
+    make_first_active: bool = True,
+) -> int:
+    """将交互多选的多个本机浏览器 Google 账号批量同步并加入 agx 多账号池。"""
+    import account_pool as _ap
+
+    _ap.adopt_root_account_if_needed()
+    added_slots: list[Any] = []
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    for idx, cand in enumerate(selected):
+        chosen_au = str(cand.get("authuser") or "0").strip() or "0"
+        lbl = _format_chrome_account_label(cand, show_secrets=show_secrets)
+        print(pal.meta(f"[{idx + 1}/{len(selected)}] 正在同步 {lbl}..."), flush=True)
+        with tempfile.TemporaryDirectory(prefix=".acct_batch_", dir=str(BASE_DIR)) as tmp_d:
+            td = Path(tmp_d)
+            os.chmod(td, 0o700)
+            st_cf = td / "cookie.txt"
+            st_sf = td / "session_state.json"
+            write_secret_file(st_cf, cand["cookie_str"] + "\n")
+            try:
+                synced_st = perform_sync(
+                    cookie_file=st_cf,
+                    state_file=st_sf,
+                    write_env=False,
+                    allow_unauth=False,
+                    show_secrets=show_secrets,
+                    authuser_override=chosen_au,
+                    palette=pal,
+                    quiet=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(pal.warn(f"  跳过 {lbl}: 同步失败 ({exc})"), flush=True)
+                continue
+            if not synced_st.get("logged_in"):
+                print(pal.warn(f"  跳过 {lbl}: 会话未登录或已过期。"), flush=True)
+                continue
+            if cfg_auto_refresh:
+                synced_st["cookie_source"] = {
+                    "mode": "chrome",
+                    "browser": cand["browser"],
+                    "profile_id": cand["profile_id"],
+                    "authuser": str(synced_st.get("authuser") or chosen_au),
+                    "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            slot_name = _ap.derive_account_name_from_state(synced_st, fallback=f"account-{idx + 1}")
+            slot = _ap.upsert_account_slot(
+                slot_name,
+                cand["cookie_str"],
+                synced_st,
+                make_active=(make_first_active and len(added_slots) == 0),
+                enabled=True,
+            )
+            added_slots.append(slot)
+            badge = _ap.account_tier_badge(slot.state)
+            mdl_cnt = len(slot.state.get("available_models") or [])
+            act_tag = " (默认活跃)" if slot.is_active else ""
+            print(pal.ok(f"  ✓ 已入池 `{slot.name}` [{badge}, {mdl_cnt} 模型]{act_tag}"), flush=True)
+
+    if not added_slots:
+        print(pal.error("未能成功同步任何选中账号。"), file=sys.stderr)
+        return 1
+    print(pal.ok(f"✓ 批量入池完成：共接入 {len(added_slots)} 个账号（运行 `agx account list` 查看与切换）。"))
+    return 0
+
+
 def cmd_login(args: argparse.Namespace) -> int:
     """一键自动扫描本地 Chrome 登录态、CDP 专用 Profile 无感续期，或从剪贴板/文件导入 Cookie 并自动同步。"""
     pal = get_palette(args)
@@ -7299,19 +7643,56 @@ def cmd_login(args: argparse.Namespace) -> int:
     if want_chrome:
         b_name = getattr(args, "browser", None) or str(auth_cfg.get("browser") or "auto")
         prof_arg = getattr(args, "profile", None) or (str(auth_cfg.get("profile") or "").strip() or None)
+        cfg_au = str(auth_cfg.get("authuser") or "auto").strip()
+        eff_au_arg = args.authuser if args.authuser is not None else (None if cfg_au.lower() == "auto" else cfg_au)
         cfg_auto_refresh = bool(auth_cfg.get("auto_refresh", True)) and not getattr(args, "no_auto_refresh", False)
+        all_browsers = bool(getattr(args, "all_browsers", False))
+        explicit_locked = bool(prof_arg and eff_au_arg is not None)
+        non_interactive = bool(getattr(args, "yes", False)) or (not sys.stdin.isatty()) or explicit_locked
         try:
             b_disp = i18n.tr("本地已安装的 Chromium 系") if b_name == "auto" else i18n.tr(f"本机 {b_name} ")
             print(pal.meta(f"正在扫描{b_disp}浏览器的 Google 登录会话 (仅只读 .google.com 白名单键)..."), flush=True)
-            sessions = _cc.scan_chrome_google_sessions(browser=b_name, profile=prof_arg)
-            if not sessions:
+            accounts = _cc.discover_chrome_google_accounts(
+                browser=b_name,
+                profile=prof_arg,
+                authuser=eff_au_arg,
+                probe_multi_login=(eff_au_arg is None and (not non_interactive)),
+                all_browsers=all_browsers,
+            )
+            if not accounts:
                 raise RuntimeError(i18n.tr(f"在 {b_name} 中未检测到已登录的 Google 会话 Cookie。"))
 
-            for cand in sessions:
-                acct_hint = f" · {mask_secret(cand['user_name'], bool(args.show_secrets))}" if cand["user_name"] else ""
+            if len(accounts) > 1:
+                selected = _prompt_select_chrome_accounts(
+                    accounts,
+                    pal,
+                    allow_multi=True,
+                    show_secrets=bool(args.show_secrets),
+                    default_index=0,
+                    non_interactive=non_interactive,
+                    prompt_verb="登录",
+                )
+                if selected is None:
+                    print(pal.meta("已取消登录。"))
+                    return 0
+                if len(selected) > 1:
+                    return _sync_selected_chrome_accounts_into_pool(
+                        selected,
+                        pal=pal,
+                        cfg_auto_refresh=cfg_auto_refresh,
+                        show_secrets=bool(args.show_secrets),
+                        make_first_active=True,
+                    )
+                ordered_candidates = selected if not non_interactive else (selected + [a for a in accounts if a is not selected[0]])
+            else:
+                ordered_candidates = accounts
+
+            for cand in ordered_candidates:
+                chosen_au = str(cand.get("authuser") or eff_au_arg or "0").strip() or "0"
+                lbl = _format_chrome_account_label(cand, show_secrets=bool(args.show_secrets))
                 print(
                     pal.meta(
-                        f"发现候选会话: {cand['browser']} / {cand['profile_id']} ({cand['display_name']}{acct_hint}, {cand['key_count']} 个键)，正在验证同步..."
+                        f"发现候选会话: {lbl} ({cand['key_count']} 个键)，正在验证同步..."
                     ),
                     flush=True,
                 )
@@ -7319,7 +7700,7 @@ def cmd_login(args: argparse.Namespace) -> int:
                 state = perform_sync(
                     allow_unauth=args.allow_unauth,
                     show_secrets=args.show_secrets,
-                    authuser_override=args.authuser,
+                    authuser_override=chosen_au,
                     palette=pal,
                 )
                 if state.get("logged_in") or args.allow_unauth:
@@ -7330,13 +7711,14 @@ def cmd_login(args: argparse.Namespace) -> int:
                                 "mode": "chrome",
                                 "browser": cand["browser"],
                                 "profile_id": cand["profile_id"],
+                                "authuser": str(disk.get("authuser") or chosen_au),
                                 "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                             }
                             save_state(disk)
                             state = disk
                         print(
                             pal.ok(
-                                f"已绑定本地 {cand['browser']} ({cand['profile_id']}) 自动无感续期：后续遇到 Cookie 轮换过期将后台自动重连。"
+                                f"已绑定本地 {cand['browser']} ({cand['profile_id']} · u/{state.get('authuser', chosen_au)}) 自动无感续期：后续遇到 Cookie 轮换过期将后台自动重连。"
                             )
                         )
                     _sync_active_pool_slot_if_matching(cand["cookie_str"], state)
@@ -7625,15 +8007,87 @@ def cmd_account(args: argparse.Namespace) -> int:
                     acquired_st = synced_st
             else:
                 if _cc.is_supported_platform():
-                    acquired_ok, acquired_ck, acquired_st = _cc.bootstrap_chrome_login(
-                        browser=b_hint if b_hint != "cdp" else "auto",
-                        profile=prof_arg,
-                        authuser=getattr(args, "authuser", None),
-                        palette=pal,
-                        quiet=False,
-                        cookie_file=stage_cf,
-                        state_file=stage_sf,
-                    )
+                    explicit_au = getattr(args, "authuser", None)
+                    all_browsers = bool(getattr(args, "all_browsers", False))
+                    existing_slots = _ap.list_account_slots()
+                    existing_emails = {
+                        str(s.state.get("email") or "").strip().lower()
+                        for s in existing_slots
+                        if str(s.state.get("email") or "").strip()
+                    }
+                    existing_keys = {
+                        (str(s.state.get("email") or "").strip().lower(), str(s.state.get("authuser") or "0").strip())
+                        for s in existing_slots
+                        if str(s.state.get("email") or "").strip()
+                    }
+                    b_scan = b_hint if b_hint != "cdp" else "auto"
+                    try:
+                        discovered = _cc.discover_chrome_google_accounts(
+                            browser=b_scan,
+                            profile=prof_arg,
+                            authuser=explicit_au,
+                            probe_multi_login=(explicit_au is None),
+                            all_browsers=all_browsers,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        print(pal.error(f"扫描本地浏览器账号失败: {exc}"), file=sys.stderr)
+                        return 1
+
+                    if discovered:
+                        default_idx = 0
+                        for idx_d, cand_d in enumerate(discovered):
+                            em_l = str(cand_d.get("email") or cand_d.get("user_name") or "").strip().lower()
+                            if em_l and em_l not in existing_emails:
+                                default_idx = idx_d
+                                break
+                        explicit_locked = bool(prof_arg and explicit_au is not None)
+                        non_interactive = bool(getattr(args, "yes", False)) or (not sys.stdin.isatty()) or explicit_locked
+                        selected_accts = _prompt_select_chrome_accounts(
+                            discovered,
+                            pal,
+                            existing_keys=existing_keys,
+                            existing_emails=existing_emails,
+                            allow_multi=(not raw_name),
+                            show_secrets=show_sec,
+                            default_index=default_idx,
+                            non_interactive=non_interactive,
+                            prompt_verb="入池",
+                        )
+                        if selected_accts is None:
+                            print(pal.meta("已取消添加账号。"))
+                            return 0
+                        if len(selected_accts) > 1:
+                            return _sync_selected_chrome_accounts_into_pool(
+                                selected_accts,
+                                pal=pal,
+                                cfg_auto_refresh=True,
+                                show_secrets=show_sec,
+                                make_first_active=bool(getattr(args, "use", False)),
+                            )
+                        chosen_cand = selected_accts[0]
+                        chosen_au = str(chosen_cand.get("authuser") or explicit_au or "0").strip() or "0"
+                        write_secret_file(stage_cf, chosen_cand["cookie_str"] + "\n")
+                        synced_st = perform_sync(
+                            cookie_file=stage_cf,
+                            state_file=stage_sf,
+                            write_env=False,
+                            allow_unauth=False,
+                            show_secrets=show_sec,
+                            authuser_override=chosen_au,
+                            palette=pal,
+                            quiet=False,
+                        )
+                        if synced_st.get("logged_in"):
+                            synced_st["cookie_source"] = {
+                                "mode": "chrome",
+                                "browser": chosen_cand["browser"],
+                                "profile_id": chosen_cand["profile_id"],
+                                "authuser": str(synced_st.get("authuser") or chosen_au),
+                                "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            }
+                            acquired_ok = True
+                            acquired_ck = chosen_cand["cookie_str"]
+                            acquired_st = synced_st
                 elif sys.platform == "win32" and _cdp.has_cdp_profile(target_cdp_dir):
                     acquired_ok, acquired_ck, acquired_st = _cdp.refresh_from_cdp(
                         browser_hint=b_hint,
@@ -8211,7 +8665,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
                 err_payload: dict[str, Any] = {
                     "ok": False,
                     "http_status": "400",
-                    "channel": "http",
+                    "channel": str(getattr(args, "mode", None) or base_defaults.get("mode") or "webchannel"),
                     "elapsed": 0.0,
                     "telemetry": {},
                     "model": req_model,
@@ -8363,7 +8817,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
                 return 1
 
     defaults = get_effective_defaults(state)
-    transport = args.mode if args.mode is not None else defaults["mode"]
+    transport = resolve_effective_transport(args.mode, defaults, cookie_str)
 
     if output_fmt in ("json", "ndjson"):
         emitted_text = ""
@@ -8684,7 +9138,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0 if http_status == "200" else 1
 
 
-REPL_EFFORT_CYCLE = ("auto", "low", "medium", "high", "max")
+REPL_EFFORT_CYCLE = ("high", "medium", "low", "auto")
 REPL_THINK_CYCLE = ("expanded", "compact", "off")
 REPL_MARKDOWN_CYCLE = ("auto", "plain", "raw")
 REPL_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
@@ -8799,7 +9253,7 @@ class ReplSession:
             self.mode_id = defaults["mode_id"]
 
         self.effort: str = args.effort if getattr(args, "effort", None) is not None else defaults["effort"]
-        self.mode: str = args.mode if getattr(args, "mode", None) is not None else defaults["mode"]
+        self.mode: str = resolve_effective_transport(getattr(args, "mode", None), defaults, cookie_str)
         self.feature_mode: str = (
             args.feature_mode if getattr(args, "feature_mode", None) is not None else defaults["feature_mode"]
         )
@@ -8903,7 +9357,7 @@ class ReplSession:
 
     def cycle_effort(self) -> str:
         """按预设档位循环切换思考强度 (effort)。"""
-        alias_norm = {"standard": "low", "extended": "high", "xhigh": "max", "deep": "max", "deep-think": "max", "unspecified": "auto"}
+        alias_norm = {"standard": "low", "extended": "high", "max": "high", "xhigh": "high", "deep": "high", "deep-think": "high", "unspecified": "auto"}
         cur = alias_norm.get(self.effort.strip().lower(), self.effort.strip().lower())
         idx = REPL_EFFORT_CYCLE.index(cur) if cur in REPL_EFFORT_CYCLE else -1
         self.effort = REPL_EFFORT_CYCLE[(idx + 1) % len(REPL_EFFORT_CYCLE)]
@@ -9534,11 +9988,11 @@ def _build_prompt_toolkit_components(
                         candidates.append((cat_alias, cat_enum))
             elif cmd_l in ("/e", "/effort"):
                 candidates = [
+                    ("high", "EXTENDED (默认最高深度思考)"),
+                    ("max", "EXTENDED (同 high 最高档)"),
+                    ("medium", "MEDIUM (中度思考)"),
+                    ("low", "STANDARD (标准)"),
                     ("auto", "模型默认"),
-                    ("low", "STANDARD"),
-                    ("medium", "MEDIUM"),
-                    ("high", "EXTENDED"),
-                    ("max", "DEEP_THINK"),
                 ]
             elif cmd_l in ("/think", "/thinking"):
                 candidates = [
@@ -9553,7 +10007,7 @@ def _build_prompt_toolkit_components(
                     ("raw", "始终保留原始 Markdown"),
                 ]
             elif cmd_l == "/mode":
-                candidates = [("http", "BG3 HTTP executeSubscription"), ("webchannel", "BG3 WebChannel v8")]
+                candidates = [("webchannel", "BG3 WebChannel v8 (默认，完整支持 Carbon/Neon)"), ("http", "BG3 HTTP executeSubscription")]
             elif cmd_l == "/feature":
                 candidates = [(k, v) for k, v in FEATURE_MODE_MAP.items()]
             elif cmd_l in ("/gw", "/gateway"):
@@ -9847,7 +10301,7 @@ def _add_chat_runtime_options(subparser: argparse.ArgumentParser) -> None:
         "--mode",
         choices=("http", "webchannel"),
         default=None,
-        help="传输通道：http=BG3 executeSubscription，webchannel=BG3 /v1/executeGraphqlStream",
+        help="传输通道：webchannel=BG3 /v1/executeGraphqlStream（默认，完整支持 Carbon/Neon），http=BG3 executeSubscription",
     )
     subparser.add_argument(
         "--feature-mode",
@@ -9951,7 +10405,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_login.add_argument("--wait-new", action="store_true", help="忽略当前剪贴板旧内容，强制等待下一次新复制")
     p_login.add_argument("--no-wait", action="store_true", help="非监听模式：仅检查当前剪贴板，未命中直接退出")
     p_login.add_argument("--wait-seconds", type=int, default=180, help="剪贴板监听最大等待秒数（默认 180）")
-    p_login.add_argument("--authuser", default=None, help="显式指定多账号槽位编号（默认自动从 cURL 识别或 0）")
+    p_login.add_argument("--authuser", default=None, help="显式指定多账号槽位编号（默认交互选择或第 1 个账号 u/0）")
+    p_login.add_argument("-y", "--yes", action="store_true", help="跳过多账号交互选择，直接默认使用第 1 个检测到的 Google 账号")
+    p_login.add_argument("--all-browsers", action="store_true", help="跨本机全部已安装 Chromium 系浏览器扫描全部 Google 账号")
     p_login.add_argument("--allow-unauth", action="store_true", help="允许无登录态探活")
     p_login.add_argument("--show-secrets", action="store_true", help="同步报告中显示明文令牌")
     _add_color_option(p_login)
@@ -9994,6 +10450,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_acct_add.add_argument("--no-wait", action="store_true", help="配合 --clipboard 仅读取当前剪贴板而不等待")
     p_acct_add.add_argument("--wait-seconds", type=int, default=180, help="交互式登录或剪贴板等待超时秒数")
     p_acct_add.add_argument("--authuser", default=None, help="显式指定 Google authuser 编号")
+    p_acct_add.add_argument("-y", "--yes", action="store_true", help="跳过多账号交互选择，自动选择第一个未入池账号")
+    p_acct_add.add_argument("--all-browsers", action="store_true", help="跨本机全部已安装 Chromium 系浏览器扫描候选账号")
     p_acct_add.add_argument("--use", action="store_true", help="入池后立即切换为当前默认活跃账号")
     p_acct_add.add_argument("--show-secrets", action="store_true", help="同步报告中显示明文账号")
     _add_color_option(p_acct_add)

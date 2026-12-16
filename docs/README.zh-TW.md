@@ -33,7 +33,7 @@
 
 <img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **為什麼能讓額度翻倍？**
 
-同一個 Google 帳號擁有**兩套完全獨立的配額池**：IDE/CLI 配額（Antigravity / API）與 **Gemini 網頁版雲端沙盒（`gemini.google.com/agent`）**。`agx` 把網頁版 `4 Carbon (effort=max)` 封裝為標準 MCP 工具，讓 Antigravity 透過輕量 `flash` 子代理將重度架構推演與程式碼稽核卸載至網頁端並行執行，主會話高階額度消耗直降一半以上。
+同一個 Google 帳號擁有**兩套完全獨立的配額池**：IDE/CLI 配額（Antigravity / API）與 **Gemini 網頁版雲端沙盒（`gemini.google.com/agent`）**。`agx` 把網頁版 `4 Carbon (effort=high)` 封裝為標準 MCP 工具，讓 Antigravity 透過輕量 `flash` 子代理將重度架構推演與程式碼稽核卸載至網頁端並行執行，主會話高階額度消耗直降一半以上。
 
 <img src="../assets/mcp.svg" width="16" height="16" align="absmiddle" /> **在 Antigravity 掛載 MCP 並建立 Subagent（2 步到位）**
 

@@ -43,8 +43,8 @@ DEFAULT_USER_CONFIG: dict[str, Any] = {
     "defaults": {
         "model": "auto-best",
         "mode_id": "",
-        "effort": "auto-best",
-        "mode": "http",
+        "effort": "high",
+        "mode": "webchannel",
         "feature_mode": "auto",
         "routing_variant_id": "",
         "auto_downgrade_model": True,

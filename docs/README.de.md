@@ -33,7 +33,7 @@ Installiere und konfiguriere agx auf meinem System, um mein Antigravity- / Gemin
 
 <img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **Wie verdoppelt (2×) es Ihr Kontingent?**
 
-Ihr Google-Konto besitzt **zwei getrennte Kontingent-Pools**: das IDE/CLI-Kontingent (Antigravity / API) und die **Gemini-Web-Agent-Sandbox (`gemini.google.com/agent`)**. `agx` stellt `4 Carbon (effort=max)` als MCP-Server bereit, sodass Antigravity komplexe Architekturanalysen und Code-Audits über schlanke `flash`-Subagents auslagert, ohne Ihr Hauptkontingent zu verbrauchen.
+Ihr Google-Konto besitzt **zwei getrennte Kontingent-Pools**: das IDE/CLI-Kontingent (Antigravity / API) und die **Gemini-Web-Agent-Sandbox (`gemini.google.com/agent`)**. `agx` stellt `4 Carbon (effort=high)` als MCP-Server bereit, sodass Antigravity komplexe Architekturanalysen und Code-Audits über schlanke `flash`-Subagents auslagert, ohne Ihr Hauptkontingent zu verbrauchen.
 
 <img src="../assets/mcp.svg" width="16" height="16" align="absmiddle" /> **Einsatz in Antigravity (MCP + Subagent in 2 Schritten)**
 

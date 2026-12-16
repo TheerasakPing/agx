@@ -33,7 +33,7 @@ Instala y configura agx en mi equipo para duplicar mi cuota de Antigravity / Gem
 
 <img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **¿Cómo duplica (2×) tu cuota?**
 
-Tu cuenta Google tiene **dos cuotas independientes**: la de IDE/CLI (Antigravity / API) y el **sandbox de Gemini Web Agent (`gemini.google.com/agent`)**. `agx` expone `4 Carbon (effort=max)` como servidor MCP para que Antigravity delegue arquitectura pesada, auditorías e investigación a subagentes ligeros `flash` sin gastar tu cuota principal.
+Tu cuenta Google tiene **dos cuotas independientes**: la de IDE/CLI (Antigravity / API) y el **sandbox de Gemini Web Agent (`gemini.google.com/agent`)**. `agx` expone `4 Carbon (effort=high)` como servidor MCP para que Antigravity delegue arquitectura pesada, auditorías e investigación a subagentes ligeros `flash` sin gastar tu cuota principal.
 
 <img src="../assets/mcp.svg" width="16" height="16" align="absmiddle" /> **Usar en Antigravity (MCP + Subagent en 2 pasos)**
 

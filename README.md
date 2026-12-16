@@ -33,7 +33,7 @@ Install and configure agx on my machine so I can 2x my Antigravity / Gemini quot
 
 <img src="assets/gemini.svg" width="16" height="16" align="absmiddle" /> **How It Doubles (2×) Your Quota**
 
-Your Google account has **two separate quota pools**: your IDE/CLI quota (Antigravity / API) and your **Gemini Web Agent sandbox (`gemini.google.com/agent`)**. `agx` turns the Web Agent pool into a local & remote MCP server (`4 Carbon`, `effort=max`) so Antigravity can offload heavy architecture, deep research, and code audits to lightweight subagents without burning your primary quota.
+Your Google account has **two separate quota pools**: your IDE/CLI quota (Antigravity / API) and your **Gemini Web Agent sandbox (`gemini.google.com/agent`)**. `agx` turns the Web Agent pool into a local & remote MCP server (`4 Carbon`, `effort=high`) so Antigravity can offload heavy architecture, deep research, and code audits to lightweight subagents without burning your primary quota.
 
 <img src="assets/mcp.svg" width="16" height="16" align="absmiddle" /> **Dropdown Model Selection + `flash_lite` Subagent Relay in Antigravity &amp; Claude Code**
 

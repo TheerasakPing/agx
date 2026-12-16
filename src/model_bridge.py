@@ -1200,7 +1200,7 @@ def compile_openai_chat_to_prompt(
             effort = eff_map.get(re_eff, re_eff)
 
     if not effort:
-        effort = model_inferred_effort or (default_effort or "").strip().lower() or "auto"
+        effort = model_inferred_effort or (default_effort or "").strip().lower() or "high"
 
     raw_stop = body.get("stop")
     stop_sequences: list[str] = []
@@ -1588,7 +1588,7 @@ def compile_anthropic_messages_to_prompt(
         effort = "max" if oc_eff in ("max", "xhigh") else oc_eff
 
     if not effort:
-        effort = model_inferred_effort or (default_effort or "").strip().lower() or "auto"
+        effort = model_inferred_effort or (default_effort or "").strip().lower() or "high"
 
     raw_stops = body.get("stop_sequences")
     stop_sequences = [s for s in raw_stops if isinstance(s, str) and s] if isinstance(raw_stops, list) else []

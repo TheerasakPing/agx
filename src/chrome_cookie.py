@@ -12,12 +12,14 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import ctypes
 import ctypes.util
 import hashlib
 import inspect
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -25,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any
@@ -427,6 +430,7 @@ def scan_chrome_google_sessions(
     *,
     browser: str = "auto",
     profile: str | None = None,
+    all_browsers: bool = False,
 ) -> list[dict[str, Any]]:
     """扫描本地浏览器各 Profile 中有效的 Google 登录态 Cookie，支持 `browser='auto'` 自动跨已安装的 Chromium 浏览器零打扰探测。"""
     b_req = (browser or "auto").strip().lower()
@@ -492,8 +496,9 @@ def scan_chrome_google_sessions(
                 "has_ts": has_ts,
                 "latest_access_utc": latest_us,
             })
-        # 若首个拥有有效登录态的浏览器已产出结果，立即返回，不触发其他浏览器的钥匙串弹窗
-        if results:
+        # 若首个拥有有效登录态的浏览器已产出结果，默认立即返回，不触发其他浏览器的钥匙串弹窗；
+        # 仅在显式开启 all_browsers=True 时继续扫描其他浏览器。
+        if results and not all_browsers:
             break
 
     if not saw_any_db:
@@ -503,6 +508,220 @@ def scan_chrome_google_sessions(
 
     results.sort(key=lambda r: (r["has_ts"], r["key_count"], r["latest_access_utc"]), reverse=True)
     return results
+
+
+def _probe_single_authuser_slot(cookie_str: str, authuser: str, timeout: int = 12) -> dict[str, Any] | None:
+    """轻量探测单个 authuser (/u/<N>/app) 是否已登录；遇重定向至 accounts.google.com 立即判定未登录。"""
+    import agx_cli as ga
+
+    url = ga.build_agent_page_url(authuser, "/app")
+    headers = [f"Cookie: {cookie_str}"]
+    try:
+        status, _, raw_resp = ga.run_curl_request(
+            url=url,
+            method="GET",
+            headers=headers,
+            follow_redirects=False,
+            include_headers=True,
+            timeout=timeout,
+            with_meta=True,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+    if status in ("301", "302", "303", "307", "308"):
+        loc_m = re.search(r"^location:\s*([^\r\n]+)", raw_resp, re.I | re.M)
+        loc = loc_m.group(1).strip() if loc_m else ""
+        if not loc:
+            return None
+        parsed_loc = urllib.parse.urlparse(loc)
+        loc_host = parsed_loc.netloc.lower()
+        expected_host = urllib.parse.urlparse(ga._get_origin()).netloc.lower()
+        if loc_host and loc_host not in (expected_host, "gemini.google.com"):
+            return None
+        try:
+            status2, eff_u, body = ga.run_curl_request(
+                url=url,
+                method="GET",
+                headers=headers,
+                follow_redirects=True,
+                timeout=timeout,
+                with_meta=True,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+        if eff_u:
+            eff_host = urllib.parse.urlparse(eff_u).netloc.lower()
+            if eff_host and eff_host not in (expected_host, "gemini.google.com"):
+                return None
+        if status2 != "200":
+            return None
+    elif status == "200":
+        sep = "\r\n\r\n" if "\r\n\r\n" in raw_resp else "\n\n"
+        body = raw_resp.split(sep, 1)[1] if sep in raw_resp else raw_resp
+    else:
+        return None
+
+    try:
+        wiz = ga.parse_wiz_global_data(body)
+    except Exception:  # noqa: BLE001
+        return None
+
+    email = str(wiz.get("oPEP7c") or "").strip()
+    gaia_id = str(wiz.get("S06Grb") or "").strip()
+    snlm0e = str(wiz.get("SNlM0e") or "").strip()
+    if not (email or gaia_id or snlm0e):
+        return None
+    actual_au = str(wiz.get("QrtxK") or "").strip() or str(authuser)
+    return {
+        "requested_authuser": str(authuser),
+        "authuser": actual_au,
+        "email": email,
+        "gaia_id": gaia_id,
+    }
+
+
+def probe_cookie_authusers(
+    cookie_str: str,
+    *,
+    max_slots: int = 10,
+    timeout: int = 12,
+) -> list[dict[str, Any]]:
+    """探测同一份浏览器 Cookie 下所有已登录的 Google Multi-Login 槽位 (/u/0, /u/1, ...)。"""
+    limit = max(1, min(int(max_slots or 10), 20))
+    first = _probe_single_authuser_slot(cookie_str, "0", timeout=timeout)
+    if first is None:
+        return [{"authuser": "0", "email": "", "gaia_id": ""}]
+
+    found: list[dict[str, Any]] = [
+        {
+            "authuser": first["authuser"],
+            "email": first["email"],
+            "gaia_id": first["gaia_id"],
+        }
+    ]
+    seen_au: set[str] = {first["authuser"]}
+    seen_ident: set[tuple[str, str]] = set()
+    if first["email"] or first["gaia_id"]:
+        seen_ident.add((first["email"].lower(), first["gaia_id"]))
+
+    if limit <= 1:
+        return found
+
+    batch_size = 5
+    start_idx = 1
+    while start_idx < limit:
+        end_idx = min(limit, start_idx + batch_size)
+        indices = [str(i) for i in range(start_idx, end_idx)]
+        batch_results: dict[str, dict[str, Any] | None] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(indices)) as ex:
+            fut_map = {
+                ex.submit(_probe_single_authuser_slot, cookie_str, au, timeout): au
+                for au in indices
+            }
+            for fut, au in fut_map.items():
+                try:
+                    batch_results[au] = fut.result()
+                except Exception:  # noqa: BLE001
+                    batch_results[au] = None
+
+        hit_boundary = False
+        for au in indices:
+            rec = batch_results.get(au)
+            if rec is None:
+                hit_boundary = True
+                break
+            actual_au = str(rec["authuser"])
+            ident = (str(rec["email"]).lower(), str(rec["gaia_id"]))
+            # 若越界槽位被服务端静默回退到已有 authuser (如 u/0)，立即停止探测
+            if actual_au in seen_au:
+                hit_boundary = True
+                break
+            seen_au.add(actual_au)
+            if (ident[0] or ident[1]) and ident in seen_ident:
+                continue
+            if ident[0] or ident[1]:
+                seen_ident.add(ident)
+            found.append({
+                "authuser": actual_au,
+                "email": rec["email"],
+                "gaia_id": rec["gaia_id"],
+            })
+        if hit_boundary:
+            break
+        start_idx = end_idx
+
+    found.sort(key=lambda x: int(x["authuser"]) if str(x["authuser"]).isdigit() else 999)
+    return found
+
+
+def discover_chrome_google_accounts(
+    *,
+    browser: str = "auto",
+    profile: str | None = None,
+    authuser: str | None = None,
+    probe_multi_login: bool = True,
+    max_authusers: int = 10,
+    all_browsers: bool = False,
+    timeout: int = 12,
+) -> list[dict[str, Any]]:
+    """统一发现本机浏览器所有已登录 Google 账号（跨 Profile + 同 Profile Multi-Login /u/0..N）。
+
+    排序保证：最活跃浏览器的主 Profile 的 u/0 永远排在第 1 位（可直接作为默认账号）。
+    """
+    sessions = scan_chrome_google_sessions(
+        browser=browser,
+        profile=profile,
+        all_browsers=all_browsers,
+    )
+    if not sessions:
+        return []
+
+    explicit_au = str(authuser or "").strip()
+    if explicit_au.lower() == "auto":
+        explicit_au = ""
+
+    if explicit_au or not probe_multi_login:
+        target_au = explicit_au or "0"
+        return [
+            {
+                **sess,
+                "authuser": target_au,
+                "email": str(sess.get("user_name") or "").strip(),
+                "gaia_id": "",
+            }
+            for sess in sessions
+        ]
+
+    # 对多个浏览器 Profile 并发探测各自内部的 /u/0..N 多账号槽位，保持原 Profile 优先级顺序
+    slots_by_idx: dict[int, list[dict[str, Any]]] = {}
+    max_workers = min(4, len(sessions))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        fut_map = {
+            ex.submit(probe_cookie_authusers, sess["cookie_str"], max_slots=max_authusers, timeout=timeout): idx
+            for idx, sess in enumerate(sessions)
+        }
+        for fut, idx in fut_map.items():
+            try:
+                slots_by_idx[idx] = fut.result()
+            except Exception:  # noqa: BLE001
+                slots_by_idx[idx] = [{"authuser": "0", "email": "", "gaia_id": ""}]
+
+    accounts: list[dict[str, Any]] = []
+    for idx, sess in enumerate(sessions):
+        slots = slots_by_idx.get(idx) or [{"authuser": "0", "email": "", "gaia_id": ""}]
+        for sl in slots:
+            au_s = str(sl.get("authuser") or "0").strip() or "0"
+            em_s = str(sl.get("email") or "").strip()
+            if not em_s and au_s == "0":
+                em_s = str(sess.get("user_name") or "").strip()
+            accounts.append({
+                **sess,
+                "authuser": au_s,
+                "email": em_s,
+                "gaia_id": str(sl.get("gaia_id") or "").strip(),
+            })
+    return accounts
 
 
 def _restore_file_bytes(path: Path, orig_bytes: bytes | None) -> None:
@@ -637,6 +856,7 @@ def _sync_chrome_candidate(
             "mode": "chrome",
             "browser": cand["browser"],
             "profile_id": cand["profile_id"],
+            "authuser": str(merged_state.get("authuser") or eff_authuser or "0"),
             "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
 
@@ -795,7 +1015,7 @@ def try_auto_refresh_from_chrome(
         orig_cookie_bytes = target_cf.read_bytes() if target_cf.is_file() else None
         orig_state_bytes = target_sf.read_bytes() if target_sf.is_file() else None
         prior_target_state = _read_json_dict(target_sf)
-        prev_au = str(st.get("authuser") or "").strip() or None
+        prev_au = str(src.get("authuser") or st.get("authuser") or "").strip() or None
         prev_email = str(st.get("email") or "").strip()
         refreshed = False
 
@@ -862,7 +1082,7 @@ def refresh_or_bootstrap_session(
         )
     if allow_interactive_bootstrap and sys.stdin.isatty():
         try:
-            prev_au = str(st.get("authuser") or "").strip() or None
+            prev_au = str(src.get("authuser") or st.get("authuser") or "").strip() or None
             eff_cf = (
                 Path(cookie_file).expanduser()
                 if cookie_file is not None

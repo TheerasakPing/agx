@@ -33,7 +33,7 @@ Installe et configure agx sur ma machine afin de doubler mon quota Antigravity /
 
 <img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **Comment cela double (2×) votre quota ?**
 
-Votre compte Google dispose de **deux quotas distincts** : le quota IDE/CLI (Antigravity / API) et le **sandbox Gemini Web Agent (`gemini.google.com/agent`)**. `agx` expose le pool web `4 Carbon (effort=max)` en serveur MCP afin qu'Antigravity délègue l'architecture lourde et les audits de code à des sous-agents `flash` légers sans consommer votre quota principal.
+Votre compte Google dispose de **deux quotas distincts** : le quota IDE/CLI (Antigravity / API) et le **sandbox Gemini Web Agent (`gemini.google.com/agent`)**. `agx` expose le pool web `4 Carbon (effort=high)` en serveur MCP afin qu'Antigravity délègue l'architecture lourde et les audits de code à des sous-agents `flash` légers sans consommer votre quota principal.
 
 <img src="../assets/mcp.svg" width="16" height="16" align="absmiddle" /> **Intégration Antigravity (MCP + Subagent en 2 étapes)**
 

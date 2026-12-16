@@ -940,7 +940,7 @@ def extract_vertex_thinking_options(
                         effort = "max"
 
     if not effort:
-        effort = (default_effort or "").strip() or "auto"
+        effort = (default_effort or "").strip() or "high"
     return effort, include_thoughts
 
 
@@ -1823,6 +1823,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         *,
         protocol: str = "vertex",
         has_tools: bool = False,
+        bg3_model: str = "",
+        mode_id: str = "",
     ) -> tuple[str | None, str | None, str]:
         try:
             ga.resolve_effort_spec(effort)
@@ -1845,9 +1847,21 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             )
         hdr_fm = (self.headers.get("x-agx-feature-mode") or "").strip().lower()
         raw_fm = (hdr_fm or self.server.default_feature_mode or str(cfg.get("feature_mode") or "") or "").strip().lower() or None
+        is_ultra_model = False
+        if bg3_model or mode_id:
+            try:
+                resolved_cat, _, _ = ga.resolve_model_spec(bg3_model, mode_id, state)
+                is_ultra_model = resolved_cat == "MODE_CATEGORY_ULTRA"
+            except Exception:  # noqa: BLE001
+                is_ultra_model = str(bg3_model or "").strip().lower() in ("ultra", "carbon", "4-carbon", "gemini-4-carbon")
         if raw_fm in (None, "auto") and has_tools:
-            # 携带客户端工具定义时默认走纯对话模式 (chat)，避免模型漂移进 Gemini Web 云端 Remy 沙盒/Canvas
-            feature_mode: str | None = "chat"
+            if is_ultra_model and bool(state.get("agent_supported", True)):
+                # 4 Carbon (MODE_CATEGORY_ULTRA) 在 WebChannel 通道下要求 remy Agent 后端；
+                # 若切到纯 chat 模式会在服务端停留在 ROUTED 阶段，因此 Ultra 保持默认 remy。
+                feature_mode: str | None = None
+            else:
+                # 非 Ultra 模型携带客户端工具定义时默认走纯对话模式 (chat)，避免漂移进云端 Remy 沙盒/Canvas
+                feature_mode = "chat"
         else:
             feature_mode = ga._normalize_feature_mode_key(raw_fm, state) if raw_fm == "auto" else raw_fm
         if feature_mode is not None and feature_mode not in ga.FEATURE_MODE_MAP:
@@ -2026,6 +2040,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 effort,
                 protocol=protocol,
                 has_tools=has_tools,
+                bg3_model=bg3_model,
+                mode_id=mode_id,
             )
 
             attachments: list[dict[str, Any]] = []
@@ -4640,7 +4656,7 @@ def register_gateway_subparser(
         sp.add_argument("--location", default=None, help=f"模拟 Vertex Location（默认 {DEFAULT_GW_LOCATION}）")
         sp.add_argument("-m", "--model", default=None, help="默认回退模型")
         sp.add_argument("-e", "--effort", default=None, help="默认思考强度 (auto/low/medium/high/max)")
-        sp.add_argument("--mode", choices=("http", "webchannel"), default=None, help="上游 BG3 传输通道")
+        sp.add_argument("--mode", choices=("http", "webchannel"), default=None, help="上游 BG3 传输通道（默认 webchannel，完整支持 Carbon/Neon）")
         sp.add_argument("--feature-mode", choices=("auto", "remy", "janus", "vesper", "chat"), default=None, help="上游 Agent 子模式")
         sp.add_argument("--key-style", choices=("vertex", "aiza"), default="vertex", help="Key 风格: vertex(AQ.xxx) / aiza(AIzaSy...)")
         sp.add_argument("--key", default=None, help="自定义固定 API Key")

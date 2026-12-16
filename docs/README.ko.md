@@ -33,7 +33,7 @@ Antigravity / Gemini 쿼터를 2배로 활용할 수 있도록 내 컴퓨터에 
 
 <img src="../assets/gemini.svg" width="16" height="16" align="absmiddle" /> **어떻게 쿼터가 2배가 되나요?**
 
-Google 계정은 IDE/CLI 쿼터(Antigravity / API)와 별개로 독립된 **Gemini 웹 에이전트 샌드박스 쿼터(`gemini.google.com/agent`)**를 제공합니다. `agx`는 웹의 `4 Carbon (effort=max)` 풀을 MCP 도구로 노출하여, Antigravity가 경량 `flash` 서브에이전트를 통해 무거운 아키텍처 추론과 코드 감사를 웹 컨테이너로 오프로드함으로써 메인 쿼터 소모를 절반 이하로 줄여 줍니다.
+Google 계정은 IDE/CLI 쿼터(Antigravity / API)와 별개로 독립된 **Gemini 웹 에이전트 샌드박스 쿼터(`gemini.google.com/agent`)**를 제공합니다. `agx`는 웹의 `4 Carbon (effort=high)` 풀을 MCP 도구로 노출하여, Antigravity가 경량 `flash` 서브에이전트를 통해 무거운 아키텍처 추론과 코드 감사를 웹 컨테이너로 오프로드함으로써 메인 쿼터 소모를 절반 이하로 줄여 줍니다.
 
 <img src="../assets/mcp.svg" width="16" height="16" align="absmiddle" /> **Antigravity에서 MCP 마운트 및 Subagent 생성 (2단계)**
 

@@ -988,11 +988,11 @@ class TuiSlashCompleter(Completer):
                     candidates.append((row["name"], f"[{row.get('tier_badge') or 'Unknown'}] 绑定该账号槽位"))
         elif cmd_l in ("/e", "/effort"):
             candidates = [
+                ("high", "EXTENDED (默认最高深度思考)"),
+                ("max", "EXTENDED (同 high 最高档)"),
+                ("medium", "MEDIUM (中度思考)"),
+                ("low", "STANDARD (标准)"),
                 ("auto", "模型默认"),
-                ("low", "STANDARD"),
-                ("medium", "MEDIUM"),
-                ("high", "EXTENDED"),
-                ("max", "DEEP_THINK"),
             ]
         elif cmd_l in ("/think", "/thinking"):
             candidates = [
@@ -1007,7 +1007,7 @@ class TuiSlashCompleter(Completer):
                 ("raw", "始终保留原始 Markdown"),
             ]
         elif cmd_l == "/mode":
-            candidates = [("http", "BG3 HTTP executeSubscription"), ("webchannel", "BG3 WebChannel v8")]
+            candidates = [("webchannel", "BG3 WebChannel v8 (默认，完整支持 Carbon/Neon)"), ("http", "BG3 HTTP executeSubscription")]
         elif cmd_l == "/feature":
             candidates = [(k, v) for k, v in ga.FEATURE_MODE_MAP.items()]
         elif cmd_l in ("/gw", "/gateway"):
@@ -1152,7 +1152,7 @@ class GeminiTuiApp:
             self.mode_id = defaults["mode_id"]
 
         self.effort: str = args.effort if getattr(args, "effort", None) is not None else defaults["effort"]
-        self.mode: str = args.mode if getattr(args, "mode", None) is not None else defaults["mode"]
+        self.mode: str = ga.resolve_effective_transport(getattr(args, "mode", None), defaults, cookie_str)
         self.feature_mode: str = (
             args.feature_mode if getattr(args, "feature_mode", None) is not None else defaults["feature_mode"]
         )
@@ -1349,9 +1349,10 @@ class GeminiTuiApp:
         alias_norm = {
             "standard": "low",
             "extended": "high",
-            "xhigh": "max",
-            "deep": "max",
-            "deep-think": "max",
+            "max": "high",
+            "xhigh": "high",
+            "deep": "high",
+            "deep-think": "high",
             "unspecified": "auto",
         }
         cur = alias_norm.get(self.effort.strip().lower(), self.effort.strip().lower())
