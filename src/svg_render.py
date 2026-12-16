@@ -49,7 +49,7 @@ from typing import Any
 
 SVG_NS = "http://www.w3.org/2000/svg"
 XLINK_NS = "http://www.w3.org/1999/xlink"
-_SVG_RASTER_CACHE_VERSION = "v2"
+_SVG_RASTER_CACHE_VERSION = "v3"
 _SVG_DARK_BG_HEX = "#0f172a"
 _SVG_DARK_BG_RGB = (15, 23, 42)
 _SVG_LIGHT_BG_HEX = "#f8fafc"
@@ -308,30 +308,126 @@ def _parse_css_declarations(decl_block: str, css_vars: dict[str, str], *, theme:
     return decls
 
 
+def _iter_css_rule_blocks(css_txt: str, media_ctx: str = "") -> list[tuple[str, str, str]]:
+    """Scan CSS text with balanced braces (ReDoS-free) into `(selector_group, declarations, media_context)`."""
+    out: list[tuple[str, str, str]] = []
+    i = 0
+    n = len(css_txt)
+    while i < n:
+        while i < n and css_txt[i] in " \t\r\n;":
+            i += 1
+        if i >= n:
+            break
+        open_b = css_txt.find("{", i)
+        if open_b == -1:
+            break
+        header = css_txt[i:open_b].strip()
+        depth = 1
+        j = open_b + 1
+        quote: str | None = None
+        while j < n and depth > 0:
+            ch = css_txt[j]
+            if quote is not None:
+                if ch == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            elif ch in ("'", '"'):
+                quote = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            j += 1
+        end_b = (j - 1) if depth == 0 else j
+        inner = css_txt[open_b + 1 : max(open_b + 1, end_b)].strip()
+        i = j
+        if not header or not inner:
+            continue
+        low_h = header.lower()
+        if low_h.startswith("@media"):
+            out.extend(_iter_css_rule_blocks(inner, media_ctx=low_h))
+        elif low_h.startswith(("@keyframes", "@-webkit-keyframes", "@font-face", "@supports", "@layer")):
+            if low_h.startswith(("@supports", "@layer")):
+                out.extend(_iter_css_rule_blocks(inner, media_ctx=media_ctx))
+            continue
+        else:
+            out.append((header, inner, media_ctx))
+    return out
+
+
+def _classify_theme_scope(sel_or_media: str) -> str:
+    """Return `'dark'`, `'light'`, or `'neutral'` for a CSS selector or `@media` header."""
+    low = sel_or_media.lower()
+    if "prefers-color-scheme" in low:
+        if "dark" in low:
+            return "dark"
+        if "light" in low:
+            return "light"
+    if 'data-theme="dark"' in low or "data-theme='dark'" in low or re.search(r"(?:^|[\s:])\.dark(?:\b|$)", low):
+        return "dark"
+    if 'data-theme="light"' in low or "data-theme='light'" in low or re.search(r"(?:^|[\s:])\.light(?:\b|$)", low):
+        return "light"
+    if "forced-colors" in low:
+        return "skip"
+    return "neutral"
+
+
 def _parse_svg_stylesheet(
     root: ET.Element,
     *,
     theme: str = "dark",
 ) -> tuple[dict[str, str], list[tuple[str, dict[str, str]]]]:
-    """Extract `:root` CSS variables and resolved `(selector, declarations)` rules from all `<style>` elements."""
-    css_vars: dict[str, str] = {}
+    """Extract `:root` CSS variables (respecting `@media (prefers-color-scheme)` & `[data-theme]`)
+    and resolved `(selector, declarations)` rules from all `<style>` elements.
+    """
+    opposite_theme = "light" if theme == "dark" else "dark"
+    base_vars: dict[str, str] = {}
+    themed_vars: dict[str, str] = {}
     raw_rules: list[tuple[list[str], str]] = []
+
     for el in root.iter():
         if _local_tag(el.tag) == "style" and (el.text or "").strip():
             css_txt = _CSS_COMMENT_RE.sub("", el.text or "")
-            for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", css_txt):
-                sels = [s.strip() for s in m.group(1).split(",") if s.strip()]
-                body = m.group(2).strip()
-                if not sels or not body:
+            for sel_group, body, media_ctx in _iter_css_rule_blocks(css_txt):
+                m_scope = _classify_theme_scope(media_ctx) if media_ctx else "neutral"
+                if m_scope in (opposite_theme, "skip"):
                     continue
-                # First pass: collect `--var` definitions from `:root`, `svg`, `*`, or any rule
-                for vm in re.finditer(r"(--[a-zA-Z0-9_-]+)\s*:\s*([^;]+)", body):
-                    css_vars[vm.group(1).strip().lower()] = vm.group(2).strip()
-                raw_rules.append((sels, body))
+                kept_sels: list[str] = []
+                for raw_sel in sel_group.split(","):
+                    s = raw_sel.strip()
+                    if not s:
+                        continue
+                    s_scope = _classify_theme_scope(s)
+                    if s_scope in (opposite_theme, "skip"):
+                        continue
+                    eff_scope = theme if (m_scope == theme or s_scope == theme) else "neutral"
+                    target_vars = themed_vars if eff_scope == theme else base_vars
+                    for vm in re.finditer(r"(--[a-zA-Z0-9_-]+)\s*:\s*([^;]+)", body):
+                        target_vars[vm.group(1).strip().lower()] = vm.group(2).strip()
+                    # Strip leading `:root` / `html` / `body` / `[data-theme="dark"]` / `.dark` scope prefixes before descendant SVG selectors
+                    clean_s = re.sub(
+                        r'^(?:(?::root|html|body)(?:\[data-theme=["\'][^"\']+["\']\]|\.(?:dark|light))?|\[data-theme=["\'][^"\']+["\']\]|\.(?:dark|light))(?=\s|$)\s*',
+                        "",
+                        s,
+                        flags=re.I,
+                    ).strip()
+                    if clean_s and not clean_s.startswith("[data-theme"):
+                        kept_sels.append(clean_s)
+                if kept_sels:
+                    raw_rules.append((kept_sels, body))
 
-    # Expand custom variables that reference other variables or `light-dark()`
-    for vk in list(css_vars.keys()):
-        css_vars[vk] = _expand_css_value(css_vars[vk], css_vars, theme=theme)
+    css_vars = {**base_vars, **themed_vars}
+    for _ in range(4):
+        changed = False
+        for vk in list(css_vars.keys()):
+            exp = _expand_css_value(css_vars[vk], css_vars, theme=theme)
+            if exp != css_vars[vk]:
+                css_vars[vk] = exp
+                changed = True
+        if not changed:
+            break
 
     resolved_rules: list[tuple[str, dict[str, str]]] = []
     for sels, body in raw_rules:
@@ -345,18 +441,12 @@ def _parse_svg_stylesheet(
     return css_vars, resolved_rules
 
 
-def _selector_specificity(sel: str, tag: str, classes: set[str], el_id: str) -> int:
-    """Return CSS specificity rank (`0` if not matched; higher means higher priority) for simple SVG selectors."""
-    s = sel.strip()
-    if not s or " " in s or ">" in s or "+" in s or "~" in s or "[" in s or ":" in s:
-        # Support basic descendant like `svg text` or `g .node` by matching the rightmost compound selector
-        parts = re.split(r"[\s>+~]+", s)
-        s = parts[-1].strip() if parts else ""
-        if not s or "[" in s or ":" in s:
-            return 0
-    if s == "*":
+def _match_compound_selector(comp: str, tag: str, classes: set[str], el_id: str) -> int:
+    if comp == "*":
         return 1
-    m = re.match(r"^([a-zA-Z0-9_-]*)(#[a-zA-Z0-9_-]+)?((?:\.[a-zA-Z0-9_-]+)*)$", s)
+    if "[" in comp or ":" in comp:
+        return 0
+    m = re.match(r"^([a-zA-Z0-9_-]*)(#[a-zA-Z0-9_-]+)?((?:\.[a-zA-Z0-9_-]+)*)$", comp)
     if not m:
         return 0
     s_tag, s_id, s_cls = m.group(1).lower(), (m.group(2) or "")[1:], m.group(3) or ""
@@ -367,13 +457,70 @@ def _selector_specificity(sel: str, tag: str, classes: set[str], el_id: str) -> 
     req_classes = [c for c in s_cls.split(".") if c]
     if any(rc not in classes for rc in req_classes):
         return 0
-    spec = 0
-    if s_id:
-        spec += 100
-    spec += 10 * len(req_classes)
-    if s_tag:
-        spec += 1
-    return spec
+    if not s_tag and not s_id and not req_classes:
+        return 0
+    return (100 if s_id else 0) + 10 * len(req_classes) + (1 if s_tag else 0)
+
+
+def _selector_specificity(
+    sel: str,
+    tag: str,
+    classes: set[str],
+    el_id: str,
+    ancestors: tuple[tuple[str, set[str], str], ...] = (),
+) -> int:
+    """Return CSS specificity rank (`0` if not matched) supporting descendant (`A B`) & child (`A > B`) selectors."""
+    s = sel.strip()
+    if not s or "+" in s or "~" in s or ":" in s or "[" in s:
+        return 0
+    tokens = [t for t in re.split(r"\s*(>)\s*|\s+", s) if t]
+    if not tokens:
+        return 0
+    # Parse alternating `[compound, op_or_None, compound, ...]`
+    chain: list[tuple[str, bool]] = []  # (compound, must_be_direct_parent_of_next)
+    idx = 0
+    while idx < len(tokens):
+        comp = tokens[idx]
+        if comp == ">":
+            return 0
+        direct_next = False
+        if idx + 1 < len(tokens) and tokens[idx + 1] == ">":
+            direct_next = True
+            idx += 2
+        else:
+            idx += 1
+        chain.append((comp, direct_next))
+
+    leaf_spec = _match_compound_selector(chain[-1][0], tag, classes, el_id)
+    if leaf_spec <= 0:
+        return 0
+    if len(chain) == 1:
+        return leaf_spec
+
+    def _match_ancestors(step_i: int, anc_i: int) -> int:
+        if step_i < 0:
+            return 0
+        if anc_i < 0:
+            return -1
+        comp, must_direct = chain[step_i]
+        if must_direct:
+            a_tag, a_cls, a_id = ancestors[anc_i]
+            sp = _match_compound_selector(comp, a_tag, a_cls, a_id)
+            if sp <= 0:
+                return -1
+            rest = _match_ancestors(step_i - 1, anc_i - 1)
+            return (sp + rest) if rest >= 0 else -1
+        for k in range(anc_i, -1, -1):
+            a_tag, a_cls, a_id = ancestors[k]
+            sp = _match_compound_selector(comp, a_tag, a_cls, a_id)
+            if sp > 0:
+                rest = _match_ancestors(step_i - 1, k - 1)
+                if rest >= 0:
+                    return sp + rest
+        return -1
+
+    anc_spec = _match_ancestors(len(chain) - 2, len(ancestors) - 1)
+    return (leaf_spec + anc_spec) if anc_spec >= 0 else 0
 
 
 def _resolve_element_style(
@@ -383,6 +530,7 @@ def _resolve_element_style(
     css_vars: dict[str, str],
     *,
     theme: str = "dark",
+    ancestors: tuple[tuple[str, set[str], str], ...] = (),
 ) -> dict[str, str]:
     """Compute effective SVG presentation style for `el` combining inheritance, attributes, `<style>`, and inline `style`."""
     st = {k: v for k, v in inherited.items() if k in _INHERITED_SVG_PROPS}
@@ -418,7 +566,7 @@ def _resolve_element_style(
 
     matched: list[tuple[int, int, dict[str, str]]] = []
     for order_idx, (sel, decls) in enumerate(css_rules):
-        spec = _selector_specificity(sel, tag, classes, el_id)
+        spec = _selector_specificity(sel, tag, classes, el_id, ancestors=ancestors)
         if spec > 0:
             matched.append((spec, order_idx, decls))
     matched.sort(key=lambda item: (item[0], item[1]))
@@ -560,6 +708,9 @@ def _prepare_svg_for_raster(
     if remove_root_wh:
         root.attrib.pop("width", None)
         root.attrib.pop("height", None)
+        existing_st = (root.attrib.get("style") or "").strip().rstrip(";")
+        wh_override = "width: 100% !important; height: 100% !important; max-width: none !important; max-height: none !important; margin: 0 !important"
+        root.attrib["style"] = f"{existing_st}; {wh_override}" if existing_st else wh_override
     else:
         scale = target_max_px / max(1.0, max(vw, vh))
         scale = max(1.0, min(scale, 4.0))
@@ -814,23 +965,35 @@ def sanitize_svg_xml(raw_svg: str) -> tuple[str, int, int, str, list[str]]:
     title_text = ""
     texts: list[str] = []
 
-    def _clean_elem(el: ET.Element) -> None:
+    def _is_inline_hidden(elem: ET.Element) -> bool:
+        if (elem.attrib.get("display") or "").strip().lower() == "none":
+            return True
+        if (elem.attrib.get("visibility") or "").strip().lower() in ("hidden", "collapse"):
+            return True
+        st_raw = (elem.attrib.get("style") or "").lower()
+        if st_raw and re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b", st_raw):
+            return True
+        return False
+
+    def _clean_elem(el: ET.Element, *, ancestor_hidden: bool = False) -> None:
         nonlocal title_text
+        cur_hidden = ancestor_hidden or _is_inline_hidden(el)
         to_remove: list[ET.Element] = []
         for child in list(el):
             ctag = _local_tag(child.tag)
             if ctag in forbidden_tags:
                 to_remove.append(child)
                 continue
+            child_hidden = cur_hidden or _is_inline_hidden(child)
             if ctag == "title" and not title_text and (child.text or "").strip():
                 title_text = (child.text or "").strip()[:80]
-            elif ctag in ("text", "tspan"):
+            elif ctag in ("text", "tspan") and not child_hidden:
                 t_val = "".join(child.itertext()).strip()
                 if t_val and ctag == "text" and len(texts) < 24:
                     texts.append(re.sub(r"\s+", " ", t_val)[:80])
             if ctag == "style" and child.text:
                 child.text = _sanitize_css_urls_and_imports(child.text)
-            _clean_elem(child)
+            _clean_elem(child, ancestor_hidden=child_hidden)
         for bad in to_remove:
             el.remove(bad)
 
@@ -1517,8 +1680,8 @@ def _pure_python_rasterize_svg(clean_svg: str, out_w: int = 320) -> tuple[int, i
                         if dx * dx + dy * dy <= rad_sq:
                             _blend_px(ix + dx, iy + dy, r, g, b, a)
 
-    def _style_map(el: ET.Element, inherited: dict[str, str]) -> dict[str, str]:
-        return _resolve_element_style(el, inherited, css_rules, css_vars, theme="dark")
+    def _style_map(el: ET.Element, inherited: dict[str, str], anc: tuple[tuple[str, set[str], str], ...]) -> dict[str, str]:
+        return _resolve_element_style(el, inherited, css_rules, css_vars, theme="dark", ancestors=anc)
 
     def _draw_arrow_tip(p_prev: tuple[float, float], p_end: tuple[float, float], col: tuple[int, int, int, int], width_px: float) -> None:
         dx = p_end[0] - p_prev[0]
@@ -1534,12 +1697,14 @@ def _pure_python_rasterize_svg(clean_svg: str, out_w: int = 320) -> tuple[int, i
         p2 = (bx + uy * awid, by - ux * awid)
         _stroke_poly([p1, p_end, p2], col, max(1.2, width_px), False)
 
-    def _walk(el: ET.Element, mat: tuple[float, ...], inh: dict[str, str]) -> None:
+    def _walk(el: ET.Element, mat: tuple[float, ...], inh: dict[str, str], anc: tuple[tuple[str, set[str], str], ...] = ()) -> None:
         lt = _local_tag(el.tag)
         if lt in ("defs", "style", "title", "desc", "metadata", "marker"):
             return
         cur_mat = _mul_mat(mat, _parse_transform(el.attrib.get("transform")))
-        st = _style_map(el, inh)
+        st = _style_map(el, inh, anc)
+        if (st.get("display") or "").lower() == "none" or (st.get("visibility") or "").lower() == "hidden":
+            return
         try:
             op = max(0.0, min(1.0, float(st.get("opacity") or 1.0)))
         except ValueError:
@@ -1655,8 +1820,9 @@ def _pure_python_rasterize_svg(clean_svg: str, out_w: int = 320) -> tuple[int, i
                     _draw_arrow_tip(pts[-2], pts[-1], stroke_c, sw_val)
 
         if lt != "text":
+            next_anc = (*anc, (lt, {c for c in (el.attrib.get("class") or "").split() if c}, (el.attrib.get("id") or "").strip()))
             for child in el:
-                _walk(child, cur_mat, st)
+                _walk(child, cur_mat, st, next_anc)
 
     _walk(root, root_mat, {})
     # Downsample 2x supersampled buffer to `(w, h)`
@@ -1679,15 +1845,44 @@ def _crop_qlmanage_square_png(png_bytes: bytes, vb_w: float, vb_h: float) -> byt
     ratio = vb_w / vb_h
     if abs(ratio - 1.0) <= 0.015:
         return png_bytes
+    def _row_has_ink(y_idx: int) -> bool:
+        step_x = max(1, pw // 24)
+        base = y_idx * pw * 4
+        for x_idx in range(0, pw, step_x):
+            off = base + x_idx * 4
+            if rgba[off] < 252 or rgba[off + 1] < 252 or rgba[off + 2] < 252 or rgba[off + 3] < 252:
+                return True
+        return False
+
+    def _col_has_ink(x_idx: int) -> bool:
+        step_y = max(1, ph // 24)
+        for y_idx in range(0, ph, step_y):
+            off = (y_idx * pw + x_idx) * 4
+            if rgba[off] < 252 or rgba[off + 1] < 252 or rgba[off + 2] < 252 or rgba[off + 3] < 252:
+                return True
+        return False
+
     if vb_w >= vb_h:
         cw = pw
         ch = max(1, min(ph, int(round(pw * vb_h / vb_w))))
         x0 = 0
-        y0 = max(0, (ph - ch) // 2)
+        top_ink = next((y for y in range(ph) if _row_has_ink(y)), None)
+        bot_ink = next((y for y in range(ph - 1, -1, -1) if _row_has_ink(y)), None)
+        if top_ink is not None and bot_ink is not None and bot_ink >= top_ink:
+            center_y = (top_ink + bot_ink + 1) // 2
+            y0 = max(0, min(ph - ch, center_y - ch // 2))
+        else:
+            y0 = max(0, (ph - ch) // 2)
     else:
         ch = ph
         cw = max(1, min(pw, int(round(ph * vb_w / vb_h))))
-        x0 = max(0, (pw - cw) // 2)
+        left_ink = next((x for x in range(pw) if _col_has_ink(x)), None)
+        right_ink = next((x for x in range(pw - 1, -1, -1) if _col_has_ink(x)), None)
+        if left_ink is not None and right_ink is not None and right_ink >= left_ink:
+            center_x = (left_ink + right_ink + 1) // 2
+            x0 = max(0, min(pw - cw, center_x - cw // 2))
+        else:
+            x0 = max(0, (pw - cw) // 2)
         y0 = 0
     if cw == pw and ch == ph:
         return png_bytes
@@ -2164,12 +2359,12 @@ def _extract_svg_diagram(clean_svg: str, *, theme: str = "dark") -> _SvgDiagram 
             return None
         return (c[0], c[1], c[2])
 
-    def _walk(el: ET.Element, mat: tuple[float, ...], inh: dict[str, str]) -> None:
+    def _walk(el: ET.Element, mat: tuple[float, ...], inh: dict[str, str], anc: tuple[tuple[str, set[str], str], ...] = ()) -> None:
         lt = _local_tag(el.tag)
         if lt in ("defs", "style", "title", "desc", "metadata", "marker", "clippath", "mask"):
             return
         cur_mat = _mul_mat(mat, _parse_transform(el.attrib.get("transform")))
-        st = _resolve_element_style(el, inh, css_rules, css_vars, theme=theme)
+        st = _resolve_element_style(el, inh, css_rules, css_vars, theme=theme, ancestors=anc)
         if (st.get("visibility") or "").lower() == "hidden" or (st.get("display") or "").lower() == "none":
             return
 
@@ -2360,7 +2555,7 @@ def _extract_svg_diagram(clean_svg: str, *, theme: str = "dark") -> _SvgDiagram 
                             cur_y += _parse_svg_length(dy_raw, fsize * 1.2)
                     if not t_txt:
                         continue
-                    ts_st = _resolve_element_style(ts, st, css_rules, css_vars, theme=theme)
+                    ts_st = _resolve_element_style(ts, st, css_rules, css_vars, theme=theme, ancestors=(*anc, (lt, {c for c in (el.attrib.get("class") or "").split() if c}, (el.attrib.get("id") or "").strip())))
                     tx, ty = _apply_mat(cur_mat, cur_x, cur_y)
                     texts.append(
                         _DiagText(
@@ -2392,8 +2587,9 @@ def _extract_svg_diagram(clean_svg: str, *, theme: str = "dark") -> _SvgDiagram 
                     )
             return
 
+        next_anc = (*anc, (lt, {c for c in (el.attrib.get("class") or "").split() if c}, (el.attrib.get("id") or "").strip()))
         for child in el:
-            _walk(child, cur_mat, st)
+            _walk(child, cur_mat, st, next_anc)
 
     _walk(root, id_mat, {})
 

@@ -85,15 +85,17 @@ import i18n
 
 
 def _tighten_win32_user_acl(path: Path) -> None:
-    """仅在 Windows 下通过 icacls 收紧配置目录与密钥文件的 NTFS ACL 为当前用户独享访问。"""
+    """仅在 Windows 下通过 icacls 收紧配置目录与密钥文件的 NTFS ACL 为当前用户独享访问（PR #9：限定 USERDOMAIN 防止同名主机账户误锁）。"""
     if sys.platform != "win32":
         return
     user = os.environ.get("USERNAME", "").strip()
     if not user:
         return
+    domain = os.environ.get("USERDOMAIN", "").strip()
+    principal = f"{domain}\\{user}" if domain and "\\" not in user else user
     try:
         is_dir = path.is_dir()
-        grant_spec = f"{user}:(OI)(CI)F" if is_dir else f"{user}:F"
+        grant_spec = f"{principal}:(OI)(CI)F" if is_dir else f"{principal}:F"
         subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", grant_spec],
             capture_output=True,
@@ -714,16 +716,40 @@ def should_preserve_markdown(markdown_mode: str, prompt: str, text: str) -> bool
 
 
 def _format_plain_segment(segment: str, palette: AnsiPalette) -> str:
-    """清洗非代码行内文本的 Markdown 符号，并转为终端加粗与清晰链接。"""
-    out = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", segment)
-    out = re.sub(r"\*\*([^*\n]+?)\*\*", lambda m: palette._wrap("1", m.group(1)), out)
-    out = re.sub(r"__([^_\n]+?)__", lambda m: palette._wrap("1", m.group(1)), out)
+    """清洗非代码行内文本的 LaTeX 数学公式与 Markdown 符号，先保护公式避免 `$A^*$` 与 `*...*` 冲突。"""
+    math_slots: list[str] = []
+    work = segment
+    if "$" in work or "\\(" in work or "\\[" in work:
+        try:
+            import widget_math_render as _wmr
+
+            shielded: list[str] = []
+            for is_m, m_txt in _wmr.split_inline_math_segments(work):
+                if is_m:
+                    sid = len(math_slots)
+                    math_slots.append(m_txt)
+                    shielded.append(f"\ue010{sid}\ue011")
+                else:
+                    shielded.append(m_txt)
+            work = "".join(shielded)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _restore_slots(s: str, bold: bool = False) -> str:
+        if not math_slots:
+            return s
+        code = "1;38;5;222" if bold else "38;5;222"
+        return re.sub(r"\ue010(\d+)\ue011", lambda mm: palette._wrap(code, math_slots[int(mm.group(1))]), s)
+
+    out = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", work)
+    out = re.sub(r"\*\*([^*\n]+?)\*\*", lambda m: palette._wrap("1", _restore_slots(m.group(1), bold=True)), out)
+    out = re.sub(r"__([^_\n]+?)__", lambda m: palette._wrap("1", _restore_slots(m.group(1), bold=True)), out)
     out = re.sub(
         r"(?<![A-Za-z0-9\\*])\*([^\s*][^*\n]*?[^\s*]|[^\s*])\*(?![A-Za-z0-9*])",
         r"\1",
         out,
     )
-    return out
+    return _restore_slots(out, bold=False)
 
 
 def render_inline_clean(text: str, palette: AnsiPalette) -> str:
@@ -780,11 +806,19 @@ def render_clean_line(
 
 
 def extract_code_blocks(text: str) -> list[dict[str, str]]:
-    """提取 Markdown 回复中的所有围栏代码块，供 /copy <编号|code> 精准复制纯代码。"""
+    """提取 Markdown 回复中的所有用户可见围栏代码块（自动剔除顶层可视化 Widget 块），供 /copy <编号|code> 精准对齐。"""
     if not text:
         return []
+    cleaned = text
+    if "templatewidget" in cleaned.lower() or "generatewidget" in cleaned.lower() or "agx-widget" in cleaned.lower():
+        try:
+            import widget_math_render as _wmr
+
+            cleaned = _wmr.strip_top_level_widgets(cleaned)
+        except Exception:  # noqa: BLE001
+            pass
     blocks: list[dict[str, str]] = []
-    raw_lines = text.splitlines()
+    raw_lines = cleaned.splitlines()
     i = 0
     n = len(raw_lines)
     while i < n:
@@ -867,8 +901,24 @@ def _normalize_unfenced_svgs_for_render(text: str) -> str:
 
 
 def _emit_streamed_svg_cards(text: str, palette: AnsiPalette) -> None:
-    """当实时流式输出已将原始 SVG 源码逐行打印后，在回合收尾自动补绘终端可视化矢量图画布。"""
-    if not text or ("<svg" not in text.lower() and "image/svg+xml" not in text.lower()):
+    """当实时流式输出已将原始 SVG / TemplateWidget 源码逐行打印后，在回合收尾自动补绘终端可视化画布。"""
+    if not text:
+        return
+    low = text.lower()
+    max_c = max(36, min(shutil.get_terminal_size((100, 24)).columns - 4, 112))
+    if "templatewidget" in low or "generatewidget" in low:
+        try:
+            import widget_math_render as _wmr
+
+            for m_w in _wmr.iter_closed_widget_blocks(text):
+                print(_wmr.render_widget_ansi(m_w, max_cols=max_c, color_enabled=palette.enabled, indent="  "))
+            svg_scan_text = _wmr.strip_top_level_widgets(text)
+        except Exception:  # noqa: BLE001
+            svg_scan_text = text
+    else:
+        svg_scan_text = text
+    low_svg = svg_scan_text.lower()
+    if "<svg" not in low_svg and "image/svg+xml" not in low_svg:
         return
     try:
         import svg_render as _sr
@@ -876,10 +926,9 @@ def _emit_streamed_svg_cards(text: str, palette: AnsiPalette) -> None:
         mode = _sr.get_svg_render_mode()
         if mode == "off":
             return
-        blks = _sr.extract_svg_blocks(text)
+        blks = _sr.extract_svg_blocks(svg_scan_text)
         if not blks:
             return
-        max_c = max(36, min(shutil.get_terminal_size((100, 24)).columns - 4, 112))
         for blk in blks:
             print(_sr.render_svg_block_ansi(blk, max_cols=max_c, color_enabled=palette.enabled, mode=mode))
     except Exception:  # noqa: BLE001
@@ -887,10 +936,17 @@ def _emit_streamed_svg_cards(text: str, palette: AnsiPalette) -> None:
 
 
 def render_clean_text(text: str, palette: AnsiPalette) -> str:
-    """将完整多行回复渲染为带代码块语法高亮与内联 SVG 矢量画布的干净终端排版文本。"""
+    """将完整多行回复渲染为带代码块语法高亮、内联 SVG 矢量画布、TemplateWidget 图表与 LaTeX 公式的终端文本。"""
     if not text:
         return ""
-    norm_text = _normalize_unfenced_svgs_for_render(text)
+    norm_text = text
+    try:
+        import widget_math_render as _wmr
+
+        norm_text = _wmr.normalize_template_widgets_for_render(norm_text)
+    except Exception:  # noqa: BLE001
+        _wmr = None  # type: ignore[assignment]
+    norm_text = _normalize_unfenced_svgs_for_render(norm_text)
     lines_out: list[str] = []
     raw_lines = norm_text.splitlines()
     i = 0
@@ -900,8 +956,10 @@ def render_clean_text(text: str, palette: AnsiPalette) -> str:
         raw_line = raw_lines[i]
         fence = re.match(r"^\s*```(.*)$", raw_line)
         if fence:
-            block_seq += 1
             lang = fence.group(1).strip().split()[0] if fence.group(1).strip() else ""
+            is_agx_widget = lang.lower() == "agx-widget"
+            if not is_agx_widget:
+                block_seq += 1
             code_buf: list[str] = []
             i += 1
             while i < n:
@@ -910,6 +968,13 @@ def render_clean_text(text: str, palette: AnsiPalette) -> str:
                     break
                 code_buf.append(raw_lines[i])
                 i += 1
+            if is_agx_widget and _wmr is not None:
+                try:
+                    max_c = max(36, min(shutil.get_terminal_size((100, 24)).columns - 4, 112))
+                    lines_out.append(_wmr.render_widget_ansi("\n".join(code_buf), max_cols=max_c, color_enabled=palette.enabled, indent="  "))
+                    continue
+                except Exception:  # noqa: BLE001
+                    pass
             rendered_svg = False
             if lang.lower() in ("svg", "xml", "html", ""):
                 try:
@@ -928,6 +993,15 @@ def render_clean_text(text: str, palette: AnsiPalette) -> str:
             if not rendered_svg:
                 lines_out.extend(_highlight_code_block_ansi(code_buf, lang, palette, block_index=block_seq))
             continue
+        if _wmr is not None:
+            disp_m = _wmr.extract_display_math_block(raw_lines, i)
+            if disp_m is not None:
+                math_u, next_i = disp_m
+                rail = palette._wrap("38;5;73", "  │  ")
+                for m_ln in math_u.splitlines() or [math_u]:
+                    lines_out.append(rail + palette._wrap("38;5;222;1", m_ln))
+                i = next_i
+                continue
         rendered, _ = render_clean_line(raw_line, palette, False)
         if rendered is not None:
             lines_out.append(rendered)
@@ -3838,6 +3912,50 @@ def _pick_selected_model_response(resp: dict[str, Any]) -> dict[str, Any] | None
     return None
 
 
+_LEADING_CANNED_BOILERPLATE_RE = re.compile(
+    r"^\s*(?:"
+    r"I['\u2019]m having a hard time fulfilling your request\.\s*Can I help you with something else instead\?"
+    r"|I seem to be encountering an error\.\s*Can I try something else for you\?"
+    r"|I encountered an error doing what you asked\.\s*Could you try again\?"
+    r"(?:\s*I['\u2019]ll need your permission to turn on the Workspace app\.)?"
+    r"|I['\u2019]ll need your permission to turn on the Workspace app\."
+    r")\s*",
+    re.IGNORECASE,
+)
+
+
+def _strip_leading_canned_boilerplate(text: str) -> tuple[str, bool]:
+    if not text:
+        return text, False
+    cur = text
+    had = False
+    while True:
+        m = _LEADING_CANNED_BOILERPLATE_RE.match(cur)
+        if not m:
+            break
+        had = True
+        cur = cur[m.end() :]
+    return cur, had
+
+
+def _node_has_builtin_code_execution(node: Any) -> bool:
+    """递归检测响应结构中是否存在 Gemini Web 内置 Python 沙盒 `codeExecution.executedCode`（Issue #10）。"""
+    if isinstance(node, dict):
+        ce = node.get("codeExecution")
+        if isinstance(ce, dict) and str(ce.get("executedCode") or "").strip():
+            return True
+        for k, v in node.items():
+            if k in ("__typename", "markdownResponse", "textResponse", "selectedParsedResponse"):
+                continue
+            if isinstance(v, (dict, list)) and _node_has_builtin_code_execution(v):
+                return True
+    elif isinstance(node, list):
+        for it in node:
+            if isinstance(it, (dict, list)) and _node_has_builtin_code_execution(it):
+                return True
+    return False
+
+
 def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
     """从单条 GraphQL 响应帧中提取阶段、错误、续聊坐标、模型归属、正文、思考与状态。"""
     snap: dict[str, Any] = {
@@ -3852,6 +3970,8 @@ def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
         "thoughts": [],
         "thought_headers": [],
         "status_updates": [],
+        "saw_code_execution": False,
+        "saw_canned_error": False,
     }
     top_errors = item.get("errors")
     if isinstance(top_errors, list):
@@ -3963,6 +4083,38 @@ def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
             joined_ast = "".join(ast_parts).strip()
             if joined_ast:
                 snap["text"] = joined_ast
+
+    if snap["text"]:
+        cleaned_txt, had_canned = _strip_leading_canned_boilerplate(snap["text"])
+        if had_canned:
+            snap["saw_canned_error"] = True
+            is_final_resp = bool(resp.get("finalResponse") is True or snap["phase"] in TERMINAL_PHASES)
+            # When genuine answer nodes follow the canned node, always keep only the real answer.
+            # On interim thinking frames (`finalResponse=false`) carrying ONLY the canned sentence, suppress it
+            # so streaming gateways don't leak premature canned boilerplate while thinking is still in flight.
+            if cleaned_txt.strip():
+                snap["text"] = cleaned_txt.lstrip()
+            elif not is_final_resp:
+                snap["text"] = ""
+
+    if snap["text"] and chosen is not None and isinstance(chosen.get("clientMiniAppArtifactContents"), list):
+        mini_map: dict[str, str] = {}
+        for art in chosen["clientMiniAppArtifactContents"]:
+            if isinstance(art, dict):
+                pid = str(art.get("componentPlaceholderId") or art.get("placeholderId") or art.get("id") or "").strip()
+                content = str(art.get("content") or art.get("html") or art.get("markdown") or art.get("code") or "").strip()
+                if pid and content:
+                    mini_map[pid] = content
+        if mini_map and "<generatewidget" in snap["text"].lower():
+            try:
+                import interactive_support as _isup
+
+                snap["text"] = _isup.inject_miniapp_artifacts_into_widgets(snap["text"], mini_map)
+            except Exception:  # noqa: BLE001
+                pass
+
+    if (chosen is not None and _node_has_builtin_code_execution(chosen)) or _node_has_builtin_code_execution(resp):
+        snap["saw_code_execution"] = True
 
     status_list = resp.get("statusUpdateResponses")
     if isinstance(status_list, list):
@@ -4247,9 +4399,15 @@ def summarize_graphql_items(
     thoughts: list[str] = []
     thought_headers: list[str] = []
     status_updates: list[str] = []
+    saw_code_execution = False
+    saw_canned_error = False
 
     for item in items:
         snap = extract_frame_snapshot(item)
+        if snap.get("saw_code_execution"):
+            saw_code_execution = True
+        if snap.get("saw_canned_error"):
+            saw_canned_error = True
         if snap["phase"] and (not phases or phases[-1] != snap["phase"]):
             phases.append(snap["phase"])
         errors.extend(snap["errors"])
@@ -4310,6 +4468,8 @@ def summarize_graphql_items(
         "thoughts": thoughts,
         "thought_headers": thought_headers,
         "status_updates": status_updates,
+        "saw_code_execution": saw_code_execution,
+        "saw_canned_error": saw_canned_error,
     }
 
 
@@ -4846,17 +5006,19 @@ def print_summary(
 
 
 def summary_is_failure(summary: dict[str, Any], http_status: str = "") -> bool:
-    """判断汇总结果是否为错误失败（供 CLI 返回正确的非零退出码）。"""
+    """判断汇总结果是否为错误失败（供 CLI 与网关准确拦截中途断流或非终态空流）。"""
     if http_status and http_status != "200":
+        return True
+    if not summary:
         return True
     if summary.get("text") or summary.get("interactive_prompts"):
         return False
     phases = summary.get("phases", [])
-    if summary.get("errors"):
+    if summary.get("errors") or summary.get("incomplete_stream"):
         return True
-    if phases and phases[-1] not in TERMINAL_PHASES:
+    if not phases or phases[-1] not in TERMINAL_PHASES:
         return True
-    if phases and phases[-1] == "FAILED":
+    if phases[-1] == "FAILED":
         return True
     return False
 
@@ -5791,6 +5953,12 @@ def chat_webchannel_mode(
                         except subprocess.TimeoutExpired:
                             cur_proc.kill()
                             cur_proc.wait(timeout=2)
+                    for _p_stream in (cur_proc.stdout, cur_proc.stderr):
+                        if _p_stream is not None:
+                            try:
+                                _p_stream.close()
+                            except OSError:
+                                pass
                     rc_back = cur_proc.returncode
                     cur_proc = None
                     if rc_back == 28 and not saw_terminal:
@@ -5832,8 +6000,15 @@ def chat_webchannel_mode(
                     except subprocess.TimeoutExpired:
                         cur_proc.kill()
                         cur_proc.wait(timeout=2)
-                if cur_proc is not None and cur_proc.returncode == 28 and not saw_terminal:
-                    timed_out = True
+                if cur_proc is not None:
+                    for _p_stream in (cur_proc.stdout, cur_proc.stderr):
+                        if _p_stream is not None:
+                            try:
+                                _p_stream.close()
+                            except OSError:
+                                pass
+                    if cur_proc.returncode == 28 and not saw_terminal:
+                        timed_out = True
     except KeyboardInterrupt:
         interrupted = True
 
@@ -6665,10 +6840,21 @@ def stream_gemini_turn(
                     except subprocess.TimeoutExpired:
                         cur_proc.kill()
                         cur_proc.wait(timeout=2)
+                if cur_proc.stdout is not None:
+                    try:
+                        cur_proc.stdout.close()
+                    except OSError:
+                        pass
                 if cur_proc.stderr is not None:
-                    err_part = cur_proc.stderr.read().decode("utf-8", errors="replace").strip()
-                    if err_part:
-                        stderr_text = err_part
+                    try:
+                        err_part = cur_proc.stderr.read().decode("utf-8", errors="replace").strip()
+                        if err_part:
+                            stderr_text = err_part
+                    finally:
+                        try:
+                            cur_proc.stderr.close()
+                        except OSError:
+                            pass
                 rc_back = cur_proc.returncode
                 cur_proc = None
                 if rc_back == 28 and not saw_terminal and not cancelled:
@@ -6710,10 +6896,21 @@ def stream_gemini_turn(
                     except subprocess.TimeoutExpired:
                         cur_proc.kill()
                         cur_proc.wait(timeout=2)
+                if cur_proc.stdout is not None:
+                    try:
+                        cur_proc.stdout.close()
+                    except OSError:
+                        pass
                 if cur_proc.stderr is not None:
-                    err_part = cur_proc.stderr.read().decode("utf-8", errors="replace").strip()
-                    if err_part:
-                        stderr_text = err_part
+                    try:
+                        err_part = cur_proc.stderr.read().decode("utf-8", errors="replace").strip()
+                        if err_part:
+                            stderr_text = err_part
+                    finally:
+                        try:
+                            cur_proc.stderr.close()
+                        except OSError:
+                            pass
                 if cur_proc.returncode == 28 and not saw_terminal and not cancelled:
                     timed_out = True
 
@@ -6738,6 +6935,8 @@ def stream_gemini_turn(
             )
         except Exception:  # noqa: BLE001
             pass
+    if summary and not saw_terminal and not cancelled and not (summary.get("text") or "").strip() and not summary.get("interactive_prompts"):
+        summary["incomplete_stream"] = True
     if summary:
         speed_tracker.finalize_with_text(str(summary.get("text") or ""))
         summary["telemetry"] = speed_tracker.snapshot(finished=True)

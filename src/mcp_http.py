@@ -526,22 +526,55 @@ class McpSessionStore:
         self._lock = threading.Lock()
         self._sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
+    @staticmethod
+    def _signal_session_close_unlocked(sess: dict[str, Any] | None) -> None:
+        if not sess:
+            return
+        q = sess.get("sse_queue")
+        if q is None:
+            return
+        try:
+            q.put_nowait(None)
+        except queue.Full:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                q.put_nowait(None)
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+
     def _evict_expired_unlocked(self, now: float) -> None:
         expired = [sid for sid, s in self._sessions.items() if (now - s["updated_ts"]) > self.ttl_sec]
         for sid in expired:
             s = self._sessions.pop(sid, None)
-            if s and s.get("sse_queue") is not None:
-                try:
-                    s["sse_queue"].put_nowait(None)
-                except Exception:  # noqa: BLE001
-                    pass
+            self._signal_session_close_unlocked(s)
 
     def create(self, *, token_fp: str, scope: str, transport: str) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
             self._evict_expired_unlocked(now)
             if len(self._sessions) >= self.max_sessions:
-                raise OverflowError(i18n.tr("活跃 MCP 会话数已达安全上限。"))
+                # Evict the oldest (LRU) idle session owned by the SAME token fingerprint (falling back to oldest
+                # active SSE session of the same token only if all slots have live SSE streams), preserving cross-token isolation.
+                idle_same_sid: str | None = None
+                any_same_sid: str | None = None
+                tok_bytes = token_fp.encode("utf-8")
+                for cand_sid, cand_sess in self._sessions.items():
+                    if hmac.compare_digest(cand_sess["token_fp"].encode("utf-8"), tok_bytes):
+                        if any_same_sid is None:
+                            any_same_sid = cand_sid
+                        if int(cand_sess.get("active_sse") or 0) <= 0:
+                            idle_same_sid = cand_sid
+                            break
+                same_tok_sid = idle_same_sid or any_same_sid
+                if same_tok_sid is None:
+                    raise OverflowError(i18n.tr("活跃 MCP 会话数已达安全上限。"))
+                evicted = self._sessions.pop(same_tok_sid, None)
+                self._signal_session_close_unlocked(evicted)
             sid = secrets.token_urlsafe(24)
             sess = {
                 "session_id": sid,
@@ -550,6 +583,7 @@ class McpSessionStore:
                 "transport": transport,
                 "created_ts": now,
                 "updated_ts": now,
+                "active_sse": 0,
                 "sse_queue": queue.Queue(maxsize=256),
             }
             self._sessions[sid] = sess
@@ -578,21 +612,13 @@ class McpSessionStore:
             if not hmac.compare_digest(sess["token_fp"].encode("utf-8"), token_fp.encode("utf-8")):
                 return False
             self._sessions.pop(sid, None)
-            if sess.get("sse_queue") is not None:
-                try:
-                    sess["sse_queue"].put_nowait(None)
-                except Exception:  # noqa: BLE001
-                    pass
+            self._signal_session_close_unlocked(sess)
             return True
 
     def close_all(self) -> None:
         with self._lock:
             for sess in self._sessions.values():
-                if sess.get("sse_queue") is not None:
-                    try:
-                        sess["sse_queue"].put_nowait(None)
-                    except Exception:  # noqa: BLE001
-                        pass
+                self._signal_session_close_unlocked(sess)
             self._sessions.clear()
 
     def count(self) -> int:
@@ -900,17 +926,21 @@ class HardenedMcpRequestHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
 
             q: queue.Queue[Any] = sess["sse_queue"]
-            while not self.srv.shutting_down.is_set():
-                try:
-                    item = q.get(timeout=SSE_KEEPALIVE_SECONDS)
-                    if item is None:
-                        break
-                    payload = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-                    self.wfile.write(f"event: message\ndata: {payload}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-                except queue.Empty:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
+            sess["active_sse"] = int(sess.get("active_sse") or 0) + 1
+            try:
+                while not self.srv.shutting_down.is_set():
+                    try:
+                        item = q.get(timeout=SSE_KEEPALIVE_SECONDS)
+                        if item is None:
+                            break
+                        payload = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+                        self.wfile.write(f"event: message\ndata: {payload}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+            finally:
+                sess["active_sse"] = max(0, int(sess.get("active_sse") or 1) - 1)
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             pass
         finally:

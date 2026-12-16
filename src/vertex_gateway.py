@@ -1391,6 +1391,27 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         # 禁止向 stdout/stderr 打印默认日志，避免干扰 TUI 或结构化日志输出
         return
 
+    def _sanitize_header_val(self, raw: Any) -> str:
+        cleaned = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", str(raw or "")).strip()
+        if not cleaned:
+            return ""
+        # RFC 7230 / Python http.server requires Latin-1 (and ASCII-safe) header values; percent-encode non-ASCII chars
+        return "".join(ch if 0x20 <= ord(ch) <= 0x7E else urllib.parse.quote(ch, safe="") for ch in cleaned)
+
+    def _observe_upstream_attribution(self, snap_or_summary: dict[str, Any] | None, channel: str | None = None) -> None:
+        attr: dict[str, str] = getattr(self, "_upstream_attr", None) or {}
+        if isinstance(snap_or_summary, dict):
+            m_name = self._sanitize_header_val(snap_or_summary.get("modelAttributionName"))
+            r_cat = self._sanitize_header_val(snap_or_summary.get("resolvedModeCategory"))
+            if m_name:
+                attr["actual_model"] = m_name
+            if r_cat:
+                attr["resolved_category"] = r_cat
+        ch_clean = self._sanitize_header_val(channel)
+        if ch_clean:
+            attr["transport"] = ch_clean
+        self._upstream_attr = attr
+
     def _add_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -1401,6 +1422,17 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "x-goog-user-project, x-agx-effort, x-agx-transport, x-agx-feature-mode, "
             "x-agx-conversation-id, x-agx-account",
         )
+        self.send_header(
+            "Access-Control-Expose-Headers",
+            "X-Agx-Actual-Model, X-Agx-Resolved-Category, X-Agx-Transport",
+        )
+        attr: dict[str, str] = getattr(self, "_upstream_attr", None) or {}
+        if attr.get("actual_model"):
+            self.send_header("X-Agx-Actual-Model", attr["actual_model"])
+        if attr.get("resolved_category"):
+            self.send_header("X-Agx-Resolved-Category", attr["resolved_category"])
+        if attr.get("transport"):
+            self.send_header("X-Agx-Transport", attr["transport"])
 
     def _is_pool_routing_enabled(self) -> bool:
         return bool(
@@ -1545,6 +1577,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         return parsed
 
     def do_OPTIONS(self) -> None:  # noqa: N802
+        self._upstream_attr = {}
         self.send_response(204)
         self._add_cors_headers()
         self.send_header("Content-Length", "0")
@@ -1559,6 +1592,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         t0 = time.monotonic()
         self._body_consumed = method in ("GET", "HEAD", "OPTIONS")
+        self._upstream_attr = {}
         parsed_url = urllib.parse.urlsplit(self.path)
         query_params = urllib.parse.parse_qs(parsed_url.query)
         route = parse_vertex_route(self.path)
@@ -1589,6 +1623,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     {
                         "status": "ok",
                         "service": "agx-vertex-gateway",
+                        "pid": os.getpid(),
                         "protocols": ["vertex", "gemini", "openai-chat", "openai-responses", "anthropic-messages"],
                         "baseUrl": urls["base_url"],
                         "openaiBaseUrl": urls["openai_base_url"],
@@ -1780,6 +1815,11 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             status_code = 499
         except Exception as exc:  # noqa: BLE001
             status_code = 500
+            self._upstream_attr = {
+                k: self._sanitize_header_val(v)
+                for k, v in (getattr(self, "_upstream_attr", None) or {}).items()
+                if self._sanitize_header_val(v)
+            }
             proto = (route or {}).get("protocol") or "vertex"
             try:
                 if proto in ("openai", "anthropic"):
@@ -1794,11 +1834,15 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             with self.server.stats_lock:
                 self.server.active_requests = max(0, self.server.active_requests - 1)
             if not (route and route["kind"] == "health"):
+                attr: dict[str, str] = getattr(self, "_upstream_attr", None) or {}
                 self.server.record_log({
                     "time": time.strftime("%H:%M:%S"),
                     "method": method,
                     "path": parsed_url.path,
                     "model": model_label,
+                    "actual_model": attr.get("actual_model", ""),
+                    "resolved_category": attr.get("resolved_category", ""),
+                    "transport": attr.get("transport", ""),
                     "action": action_label,
                     "status": status_code,
                     "elapsed": round(elapsed, 2),
@@ -2082,13 +2126,28 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self._raise_gateway_error(protocol, 400, "INVALID_ARGUMENT", str(exc))
 
+            explicit_fm = bool(
+                (self.headers.get("x-agx-feature-mode") or "").strip()
+                or self.server.default_feature_mode
+                or str(cfg.get("feature_mode") or "").strip()
+            )
+            allow_remy_fallback = bool(not explicit_fm and feature_mode == "chat" and slot_state.get("agent_supported", True))
+            eff_tr_label = ga.resolve_effective_transport(transport, ga.get_effective_defaults(slot_state), slot_cookie)
+            self._observe_upstream_attribution(None, eff_tr_label)
+
             on_frame_cb: Callable[[dict[str, Any], dict[str, Any]], None] | None = None
             cancel_ev: threading.Event | None = None
             stream_state_fn: Callable[[], tuple[bool, bool, bool]] | None = None
             if make_stream_hooks_fn is not None:
-                on_frame_cb, cancel_ev, stream_state_fn = make_stream_hooks_fn(
+                raw_hook_cb, cancel_ev, stream_state_fn = make_stream_hooks_fn(
                     canonical_model, include_thoughts
                 )
+
+                def _attr_tracking_on_frame(snap_f: dict[str, Any], raw_f: dict[str, Any]) -> None:
+                    self._observe_upstream_attribution(snap_f, eff_tr_label)
+                    raw_hook_cb(snap_f, raw_f)
+
+                on_frame_cb = _attr_tracking_on_frame
 
             result = self._run_guarded_upstream_turn(
                 prompt=prompt,
@@ -2099,12 +2158,17 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 effort=effort,
                 transport=transport,
                 feature_mode=feature_mode,
+                allow_remy_fallback=allow_remy_fallback,
                 conversation_id=conv_id,
                 attachments=attachments or None,
                 tool_nonce=tool_nonce,
                 allowed_tool_names=allowed_tool_names,
                 on_frame=on_frame_cb,
                 cancel_event=cancel_ev,
+            )
+            self._observe_upstream_attribution(
+                result.get("summary") if isinstance(result, dict) else None,
+                str(result.get("channel") or eff_tr_label) if isinstance(result, dict) else eff_tr_label,
             )
 
             headers_committed, client_disconnected, stopped = (
@@ -2201,6 +2265,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         effort: str,
         transport: str | None,
         feature_mode: str | None,
+        allow_remy_fallback: bool = False,
         conversation_id: str,
         attachments: list[dict[str, Any]] | None,
         tool_nonce: str,
@@ -2231,6 +2296,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         open_tag, _ = mb.make_tool_tags(tool_nonce)
         stall_budget = min(float(max(1, int(self.server.upstream_timeout))), GW_TOOL_STALL_TIMEOUT)
         cur_prompt = prompt
+        cur_feature_mode = feature_mode
         committed_prefix = ""
         last_result: dict[str, Any] = {}
         last_drift_reason = ""
@@ -2242,19 +2308,32 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             drift_cancel = threading.Event()
             comp_cancel = _CompositeCancelEvent(cancel_event, drift_cancel)
             saw_code_exec = False
+            saw_canned_err = False
             gate_released = bool(committed_prefix)
+            hold_thoughts_until_gate = bool(allow_remy_fallback and cur_feature_mode == "chat" and not gate_released)
             buffered_snap: dict[str, Any] | None = None
             buffered_raw: dict[str, Any] = {}
+            buffered_thought_frames: list[tuple[dict[str, Any], dict[str, Any]]] = []
             latest_clean_attempt_text = ""
 
             def _guarded_on_frame(snap: dict[str, Any], raw_ev: dict[str, Any]) -> None:
-                nonlocal saw_code_exec, gate_released, buffered_snap, buffered_raw, latest_clean_attempt_text
-                if on_frame is None or (cancel_event is not None and cancel_event.is_set()):
+                nonlocal saw_code_exec, saw_canned_err, gate_released, buffered_snap, buffered_raw, latest_clean_attempt_text
+                if snap.get("saw_code_execution"):
+                    saw_code_exec = True
+                if snap.get("saw_canned_error"):
+                    saw_canned_err = True
+                if cancel_event is not None and cancel_event.is_set():
                     return
                 raw_txt = str(snap.get("text") or "")
                 clean_txt, had_code_exec = mb.strip_builtin_code_exec_tail(raw_txt)
+                if snap.get("saw_code_execution"):
+                    had_code_exec = True
                 if clean_txt:
                     latest_clean_attempt_text = clean_txt
+                if on_frame is None:
+                    if had_code_exec:
+                        drift_cancel.set()
+                    return
 
                 if had_code_exec:
                     saw_code_exec = True
@@ -2266,7 +2345,10 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                         patched_snap = dict(snap)
                         patched_snap["text"] = ""
                         if patched_snap.get("thoughts") or patched_snap.get("responseId"):
-                            on_frame(patched_snap, raw_ev)
+                            if hold_thoughts_until_gate:
+                                buffered_thought_frames.append((patched_snap, raw_ev))
+                            else:
+                                on_frame(patched_snap, raw_ev)
                         buffered_snap = dict(snap)
                         buffered_snap["text"] = clean_txt
                         buffered_raw = raw_ev
@@ -2282,6 +2364,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                     if has_envelope_start or safe_long_prose:
                         gate_released = True
+                        for t_snap, t_raw in buffered_thought_frames:
+                            on_frame(t_snap, t_raw)
+                        buffered_thought_frames.clear()
                         buffered_snap = None
                         out_snap = dict(snap)
                         out_snap["text"] = committed_prefix + clean_txt
@@ -2293,7 +2378,10 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                         if snap.get("thoughts") or snap.get("responseId"):
                             thought_only = dict(snap)
                             thought_only["text"] = ""
-                            on_frame(thought_only, raw_ev)
+                            if hold_thoughts_until_gate:
+                                buffered_thought_frames.append((thought_only, raw_ev))
+                            else:
+                                on_frame(thought_only, raw_ev)
                     return
 
                 out_snap = dict(snap)
@@ -2308,14 +2396,14 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 mode_id=mode_id,
                 effort=effort,
                 transport=transport,
-                feature_mode=feature_mode,
+                feature_mode=cur_feature_mode,
                 conversation_id=conversation_id,
                 timeout=self.server.upstream_timeout,
                 stall_timeout=stall_budget,
                 allow_unauth=self.server.allow_unauth_upstream,
                 persist_conversation=False,
                 attachments=attachments,
-                on_frame=_guarded_on_frame if on_frame is not None else None,
+                on_frame=_guarded_on_frame,
                 cancel_event=comp_cancel,  # type: ignore[arg-type]
             )
             last_result = res
@@ -2325,6 +2413,10 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
 
             summary = dict(res.get("summary") or {})
             res["summary"] = summary
+            if summary.get("saw_code_execution"):
+                saw_code_exec = True
+            if summary.get("saw_canned_error"):
+                saw_canned_err = True
             raw_final_text = str(summary.get("text") or latest_clean_attempt_text or "")
             clean_final_text, summary_had_code_exec = mb.strip_builtin_code_exec_tail(raw_final_text)
             if summary_had_code_exec:
@@ -2351,19 +2443,37 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 clean_final_text,
                 has_valid_tool_calls=has_valid_calls,
                 saw_builtin_code_exec=saw_code_exec,
-                stall_timed_out=bool(res.get("stall_timed_out")),
+                saw_canned_error=saw_canned_err,
+                stall_timed_out=bool(
+                    res.get("stall_timed_out")
+                    or (not res.get("ok") and not combined_text.strip() and not summary.get("errors"))
+                ),
             )
 
             if not drift_reason:
-                if on_frame is not None and not gate_released and buffered_snap is not None:
-                    flushed_snap = dict(buffered_snap)
-                    flushed_snap["text"] = combined_text
-                    on_frame(flushed_snap, buffered_raw)
+                if on_frame is not None and not gate_released:
+                    for t_snap, t_raw in buffered_thought_frames:
+                        on_frame(t_snap, t_raw)
+                    buffered_thought_frames.clear()
+                    if buffered_snap is not None:
+                        flushed_snap = dict(buffered_snap)
+                        flushed_snap["text"] = combined_text
+                        on_frame(flushed_snap, buffered_raw)
                 return res
 
             last_drift_reason = drift_reason
             if attempt >= GW_TOOL_MAX_DRIFT_RETRIES:
                 break
+
+            # Issue #16 / #10 / #11: When auto-selected `chat` mode stalls or repeatedly hits sandbox codeExecution / canned error
+            # with zero committed output, automatically fall back to `remy` (None) for subsequent retry attempts.
+            if (
+                allow_remy_fallback
+                and cur_feature_mode == "chat"
+                and not gate_released
+                and drift_reason in ("stream_stall", "builtin_code_exec", "canned_error_drift", "unattached_tool_hallucination")
+            ):
+                cur_feature_mode = None
 
             if gate_released and clean_final_text:
                 committed_prefix = combined_text
@@ -2377,6 +2487,23 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 already_emitted_text=committed_prefix,
                 attempt=attempt + 1,
             )
+
+        # 若仅命中疑似“未挂载工具”措辞但重试耗尽后仍有完整非空可读回答，保留该文本返回而非硬转 502
+        if (
+            last_drift_reason == "unattached_tool_hallucination"
+            and last_result
+            and bool(last_result.get("ok"))
+            and str((last_result.get("summary") or {}).get("text") or "").strip()
+        ):
+            if on_frame is not None and not gate_released:
+                for t_snap, t_raw in buffered_thought_frames:
+                    on_frame(t_snap, t_raw)
+                buffered_thought_frames.clear()
+                if buffered_snap is not None:
+                    flushed_snap = dict(buffered_snap)
+                    flushed_snap["text"] = str((last_result.get("summary") or {}).get("text") or "")
+                    on_frame(flushed_snap, buffered_raw)
+            return last_result
 
         # 重试耗尽仍发生漂移或看门狗停滞：显式标记上游失败以便返回清晰 502/504 而非交付残缺伪预算文本
         if last_drift_reason:
@@ -4361,8 +4488,10 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
     eff_gw_timeout = int(args.timeout) if args.timeout is not None else ga._get_effective_stream_timeout()
     if args.daemon:
         existing_pid = _read_pid_file()
-        if existing_pid and _is_pid_alive(existing_pid) and probe_gateway_health(urls["base_url"]):
-            print(pal.warn(f"Vertex 网关已在后台运行 (PID={existing_pid}, {urls['base_url']})"))
+        existing_health = probe_gateway_health(urls["base_url"], timeout=0.4)
+        if existing_health is not None:
+            pid_note = f"PID={existing_pid}, " if (existing_pid and _is_pid_alive(existing_pid)) else ""
+            print(pal.warn(f"Vertex 网关已在后台运行 ({pid_note}{urls['base_url']})"))
             return 0
         cmd = [
             sys.executable,
@@ -4415,16 +4544,41 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
                 env=dict(os.environ),
                 **popen_extra,
             )
-        ga.write_secret_file(_gw_pid_file(), f"{proc.pid}\n")
 
+        # Defer writing gateway.pid until readiness is confirmed AND `/health` reports our own child PID
+        # so a concurrent EADDRINUSE loser never overwrites a winning gateway's PID file (Issue #16).
         ready = False
+        concurrent_pid: int | None = None
         for _ in range(60):
+            h_info = probe_gateway_health(urls["base_url"], timeout=0.25)
+            if isinstance(h_info, dict):
+                reported_pid = h_info.get("pid")
+                if reported_pid == proc.pid and proc.poll() is None:
+                    ready = True
+                    break
+                if isinstance(reported_pid, int) and reported_pid > 0 and reported_pid != proc.pid:
+                    concurrent_pid = reported_pid
+                    if proc.poll() is not None:
+                        break
+                elif reported_pid is None and proc.poll() is None:
+                    time.sleep(0.05)
+                    if proc.poll() is None:
+                        ready = True
+                        break
             if proc.poll() is not None:
                 break
-            if probe_gateway_health(urls["base_url"], timeout=0.25):
-                ready = True
-                break
             time.sleep(0.1)
+
+        if not ready and concurrent_pid is not None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1)
+                except Exception:  # noqa: BLE001
+                    pass
+            print(pal.ok(f"✓ Vertex AI 兼容网关已在后台运行 (PID={concurrent_pid})"))
+            print(_format_gateway_card_text(cfg, running=True, show_secrets=bool(args.show_secrets)))
+            return 0
 
         if not ready:
             if proc.poll() is None:
@@ -4436,14 +4590,10 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
                         proc.kill()
                     except Exception:  # noqa: BLE001
                         pass
-            try:
-                if _read_pid_file() == proc.pid:
-                    _gw_pid_file().unlink()
-            except OSError:
-                pass
             print(pal.error(f"后台 Vertex 网关启动失败，请检查日志: {log_path}"), file=sys.stderr)
             return 1
 
+        ga.write_secret_file(_gw_pid_file(), f"{proc.pid}\n")
         print(pal.ok(f"✓ Vertex AI 兼容网关已在后台启动 (PID={proc.pid})"))
         print(_format_gateway_card_text(cfg, running=True, show_secrets=bool(args.show_secrets)))
         print(pal.meta(f"日志文件: {log_path}"))
@@ -4452,7 +4602,14 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
     def _print_access_log(entry: dict[str, Any]) -> None:
         st = int(entry.get("status", 200))
         badge = pal.ok(str(st)) if st < 400 else pal.error(str(st))
-        mdl = f" [{entry['model']}]" if entry.get("model") else ""
+        req_m = str(entry.get("model") or "").strip()
+        act_m = str(entry.get("actual_model") or "").strip()
+        if req_m and act_m:
+            mdl = f" [{req_m} -> {act_m}]"
+        elif req_m or act_m:
+            mdl = f" [{req_m or act_m}]"
+        else:
+            mdl = ""
         print(
             f"{pal.meta(entry['time'])} {entry['method']} {entry['path']}{mdl} -> {badge} ({entry['elapsed']:.2f}s)",
             flush=True,

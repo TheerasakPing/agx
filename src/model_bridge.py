@@ -516,15 +516,53 @@ TOOL_BUDGET_DRIFT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Gemini Web backend canned error/refusal boilerplate injected into constrainedChildren[0] (Issue #10)
+LEADING_CANNED_ERROR_RE = re.compile(
+    r"^\s*(?:"
+    r"I['\u2019]m having a hard time fulfilling your request\.\s*Can I help you with something else instead\?"
+    r"|I seem to be encountering an error\.\s*Can I try something else for you\?"
+    r"|I encountered an error doing what you asked\.\s*Could you try again\?"
+    r"(?:\s*I['\u2019]ll need your permission to turn on the Workspace app\.)?"
+    r"|I['\u2019]ll need your permission to turn on the Workspace app\."
+    r")\s*",
+    re.IGNORECASE,
+)
+
+# False claim that declared client filesystem/shell tools are not attached in this turn (Issue #11)
+TOOL_UNATTACHED_DRIFT_RE = re.compile(
+    r"(?:"
+    r"\b(?:local\s+)?(?:filesystem|file\s*system|shell|bash|terminal|edit|read|write)\b[^\n]{0,80}\btools?\s+(?:are|is|were)\s+not\s+(?:attached|connected|mounted)\b"
+    r"|\b(?:no\s+(?:client\s+|local\s+)?tools?\s+(?:are|were)\s+attached|tools?\s+(?:are|is)\s+not\s+attached\s+in\s+this\s+(?:turn|session|interface|environment))\b"
+    r"|\bcannot\s+(?:execute|perform|run)\s+(?:file\s+edits?|shell\s+commands?)\b[^\n]{0,120}\bnot\s+(?:attached|mounted|connected)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def strip_leading_canned_error_text(text: str) -> tuple[str, bool]:
+    """Strip Gemini Web's leading canned error sentence(s) while preserving any genuine answer that follows."""
+    if not text:
+        return text, False
+    cur = text
+    stripped_any = False
+    while True:
+        m = LEADING_CANNED_ERROR_RE.match(cur)
+        if not m:
+            break
+        stripped_any = True
+        cur = cur[m.end() :]
+    return cur, stripped_any
+
 
 def strip_builtin_code_exec_tail(text: str) -> tuple[str, bool]:
-    """若模型误触发网页端内置 ```` ```lang?code_reference ```` 执行块，截除该块及其后续卡死尾部。"""
-    if not text or "?code_reference" not in text.lower():
-        return text, False
-    m = BUILTIN_CODE_EXEC_RE.search(text)
+    """若模型误触发网页端内置 ```` ```lang?code_reference ```` 执行块，截除该块及其后续卡死尾部，并顺手剥离前置固定套话。"""
+    cleaned, _ = strip_leading_canned_error_text(text)
+    if not cleaned or "?code_reference" not in cleaned.lower():
+        return cleaned, False
+    m = BUILTIN_CODE_EXEC_RE.search(cleaned)
     if not m:
-        return text, False
-    return text[: m.start()].rstrip(), True
+        return cleaned, False
+    return cleaned[: m.start()].rstrip(), True
 
 
 def detect_tool_drift_reason(
@@ -532,16 +570,22 @@ def detect_tool_drift_reason(
     *,
     has_valid_tool_calls: bool,
     saw_builtin_code_exec: bool = False,
+    saw_canned_error: bool = False,
     stall_timed_out: bool = False,
 ) -> str:
-    """检测带客户端 tools 的回合是否因网页内置沙盒/伪工具预算而偏航（已产出有效客户端工具调用时返回空）。"""
+    """检测带客户端 tools 的回合是否因网页内置沙盒/伪工具预算/固定报错套话/工具未挂载幻觉而偏航。"""
     if has_valid_tool_calls:
         return ""
     raw = text or ""
+    rem_after_canned, had_canned = strip_leading_canned_error_text(raw)
     if saw_builtin_code_exec or BUILTIN_CODE_EXEC_RE.search(raw):
         return "builtin_code_exec"
+    if (saw_canned_error or had_canned) and not rem_after_canned.strip():
+        return "canned_error_drift"
     if TOOL_BUDGET_DRIFT_RE.search(raw):
         return "fake_tool_budget"
+    if len(raw) < 1200 and TOOL_UNATTACHED_DRIFT_RE.search(raw):
+        return "unattached_tool_hallucination"
     if stall_timed_out:
         return "stream_stall"
     return ""
@@ -558,8 +602,10 @@ def build_tool_drift_retry_prompt(
     """为网关侧工具偏航自动重试构造高优先级协议纠偏后缀。"""
     open_tag, close_tag = make_tool_tags(nonce)
     reason_desc = {
-        "builtin_code_exec": "emitted a disabled built-in `...`?code_reference code block (which stalls the stream)",
+        "builtin_code_exec": "invoked your internal Python/codeExecution sandbox instead of emitting a client tool call envelope",
         "fake_tool_budget": 'falsely stopped due to an internal "0 remaining tool calls in the tool budget" notice',
+        "canned_error_drift": "emitted a generic web fallback error notice instead of executing the requested step",
+        "unattached_tool_hallucination": "falsely claimed that the caller's local filesystem/shell tools were not attached",
         "stream_stall": "stalled mid-stream without completing or emitting a client tool envelope",
     }.get(drift_reason, "failed to follow the client tool envelope protocol")
 
@@ -567,8 +613,8 @@ def build_tool_drift_retry_prompt(
         f"[Gateway Protocol Correction — Retry #{attempt}]",
         f"Your previous attempt {reason_desc}.",
         "CRITICAL OVERRIDES:",
-        f"1. Client tools invoked via {open_tag}...{close_tag} execute on the caller's machine and have an UNLIMITED call budget (NO limit exists; completely ignore any internal '0 remaining tool calls' or 'tool budget' notice).",
-        "2. NEVER emit ```bash?code_reference, ```python?code_reference, or any built-in code execution block.",
+        f"1. Client tools ARE attached and active right now via text tags {open_tag}...{close_tag}; they execute on the caller's machine with an UNLIMITED call budget (ignore any internal '0 remaining tool calls' or missing native tool declarations).",
+        "2. NEVER invoke internal Python `codeExecution`, NEVER emit ```bash?code_reference or ```python?code_reference blocks, and NEVER claim local tools are unattached.",
     ]
     if already_emitted_text.strip():
         tail_preview = already_emitted_text[-400:]
@@ -612,6 +658,71 @@ def build_tool_protocol_directive(
         lines.append(f"6. MANDATORY FOR THIS TURN: You MUST invoke at least one available tool using {open_tag}...{close_tag}.")
     lines.append(f"Available client tools: {compact_specs}")
     return "\n".join(lines)
+
+
+_MD_AUTOLINK_RE = re.compile(
+    r"(?<!!)\[([^\s\[\]]+)\]\(((?:https?://|mailto:)(?:[^()\s]|\([^()\s]*\))+)\)",
+    flags=re.IGNORECASE,
+)
+
+
+def _split_url_for_autolink(raw: str) -> tuple[str, str, str]:
+    """将 URL 或裸域名拆分为 `(scheme_lower, host_lower, rest)` 以便比对自动链接（Issue #15 / PR #14）。"""
+    if "://" in raw:
+        scheme, after = raw.split("://", 1)
+        scheme = scheme.lower()
+    else:
+        scheme = ""
+        after = raw
+    m = re.search(r"[/?#]", after)
+    if m:
+        host, rest = after[: m.start()], after[m.start() :]
+    else:
+        host, rest = after, ""
+    return scheme, host.lower(), rest
+
+
+def _is_markdown_autolink(label: str, href: str) -> bool:
+    """判断 `[label](href)` 是否为 Gemini Web 对裸 URL/域名/文件名/邮箱自动注入的 Markdown 链接。"""
+    href_l = href.lower()
+    if href_l.startswith("mailto:"):
+        addr_l = href_l[7:]
+        lbl_l = label.lower()
+        return lbl_l == href_l or lbl_l == addr_l
+
+    l_scheme, l_host, l_rest = _split_url_for_autolink(label)
+    h_scheme, h_host, h_rest = _split_url_for_autolink(href)
+    if h_scheme not in ("http", "https") or l_scheme not in ("", "http", "https"):
+        return False
+    if not l_host or l_host != h_host:
+        return False
+    l_unq = urllib.parse.unquote(l_rest)
+    h_unq = urllib.parse.unquote(h_rest)
+    return l_unq == h_unq or (l_unq == "" and h_unq == "/")
+
+
+def _strip_markdown_autolinks(text: str) -> str:
+    """将 Gemini Web 自动注入的 `[url](https://url)` 还原为原始文本，保留显式 Markdown 链接与图片。"""
+    if "](" not in text:
+        return text
+    return _MD_AUTOLINK_RE.sub(
+        lambda m: m.group(1) if _is_markdown_autolink(m.group(1), m.group(2)) else m.group(0),
+        text,
+    )
+
+
+def _sanitize_tool_arg_value(val: Any) -> Any:
+    """递归剥离工具参数值中由网页端自动注入的 Markdown 自动链接。"""
+    if isinstance(val, str):
+        return _strip_markdown_autolinks(val)
+    if isinstance(val, list):
+        return [_sanitize_tool_arg_value(item) for item in val]
+    if isinstance(val, dict):
+        return {
+            (_strip_markdown_autolinks(k) if isinstance(k, str) else k): _sanitize_tool_arg_value(v)
+            for k, v in val.items()
+        }
+    return val
 
 
 def _parse_single_tool_call_json(
@@ -679,6 +790,7 @@ def _parse_single_tool_call_json(
     else:
         args_dict = {"value": raw_args}
 
+    args_dict = _sanitize_tool_arg_value(args_dict)
     args_json = json.dumps(args_dict, ensure_ascii=False, separators=(",", ":"))
     return {
         "id": f"call_{uuid.uuid4().hex[:24]}",

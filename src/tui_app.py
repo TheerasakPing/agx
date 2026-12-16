@@ -144,6 +144,8 @@ TUI_STYLE = Style.from_dict({
     "code.builtin": "#56b6c2",
     "code.op": "#56b6c2",
     "code.attr": "#e06c75",
+    "math": "#e5c07b",
+    "math.rail": "#56b6c2",
     "table.border": "#4b5563",
     "table.header": "#5fafff bold",
     "quote": "#9a9a9a",
@@ -470,28 +472,39 @@ def _wrap_styled_fragments(
     first_prefix: StyleAndTextTuples | None = None,
     cont_prefix: StyleAndTextTuples | None = None,
 ) -> list[StyleAndTextTuples]:
-    """按终端 CJK 可见宽度精确折行 styled fragments，绝不破坏边框或切断宽字符。"""
-    max_w = max(12, int(width))
+    """按终端 CJK 可见宽度精确折行 styled fragments，优先在词边界/空格断行，绝不破坏边框或劈断公式与英文词。"""
     fp = list(first_prefix or [])
     cp = list(cont_prefix if cont_prefix is not None else fp)
     fp_w = _fragments_width(fp)
     cp_w = _fragments_width(cp)
+    max_w = max(max(fp_w, cp_w) + 1, int(width))
 
     lines: list[StyleAndTextTuples] = []
-    cur: StyleAndTextTuples = list(fp)
+    # Store current line cells after prefix as `(style, ch, cw)` so we can backtrack cleanly to word boundary
+    cur_prefix: StyleAndTextTuples = list(fp)
+    cur_prefix_w = fp_w
+    cur_cells: list[tuple[str, str, int]] = []
     cur_w = fp_w
 
-    def _push_chunk(style: str, ch: str) -> None:
-        if cur and cur[-1][0] == style:
-            cur[-1] = (style, cur[-1][1] + ch)
-        else:
-            cur.append((style, ch))
+    def _coalesce_line(pref: StyleAndTextTuples, cells: list[tuple[str, str, int]]) -> StyleAndTextTuples:
+        row: StyleAndTextTuples = list(pref)
+        for st, ch, _ in cells:
+            if row and row[-1][0] == st:
+                row[-1] = (st, row[-1][1] + ch)
+            else:
+                row.append((st, ch))
+        return row
 
-    def _newline() -> None:
-        nonlocal cur, cur_w
-        lines.append(cur)
-        cur = list(cp)
-        cur_w = cp_w
+    def _flush_line(cells_to_emit: list[tuple[str, str, int]], carry: list[tuple[str, str, int]]) -> None:
+        nonlocal cur_prefix, cur_prefix_w, cur_cells, cur_w
+        lines.append(_coalesce_line(cur_prefix, cells_to_emit))
+        cur_prefix = list(cp)
+        cur_prefix_w = cp_w
+        # Strip leading single spaces on wrapped continuation line
+        while carry and carry[0][1] == " ":
+            carry = carry[1:]
+        cur_cells = carry
+        cur_w = cur_prefix_w + sum(c[2] for c in cur_cells)
 
     for style, text in frags:
         if not text:
@@ -500,51 +513,107 @@ def _wrap_styled_fragments(
             if ch == "\r":
                 continue
             if ch == "\n":
-                _newline()
+                _flush_line(cur_cells, [])
                 continue
             if ch == "\t":
                 ch = "  "
                 cw = 2
             else:
                 cw = max(0, get_cwidth(ch))
-            if cur_w + cw > max_w and cur_w > (fp_w if not lines else cp_w):
-                _newline()
-            _push_chunk(style, ch)
+            if cur_w + cw > max_w and cur_cells:
+                # Prefer breaking at a recent whitespace/delimiter within the last 16 columns to avoid splitting words/math
+                break_idx = -1
+                back_cols = 0
+                if ch != " " and cw == 1:
+                    for idx_b in range(len(cur_cells) - 1, 0, -1):
+                        back_cols += cur_cells[idx_b][2]
+                        if back_cols > 16:
+                            break
+                        b_ch = cur_cells[idx_b][1]
+                        if b_ch == " ":
+                            break_idx = idx_b
+                            break
+                if break_idx > 0:
+                    head_cells = cur_cells[:break_idx]
+                    tail_cells = list(cur_cells[break_idx + 1 :])
+                    trimmed_tail = list(tail_cells)
+                    while trimmed_tail and trimmed_tail[0][1] == " ":
+                        trimmed_tail.pop(0)
+                    if cp_w + sum(c[2] for c in trimmed_tail) + cw <= max_w:
+                        _flush_line(head_cells, tail_cells)
+                    else:
+                        _flush_line(cur_cells, [])
+                else:
+                    _flush_line(cur_cells, [])
+                if ch == " " and not cur_cells:
+                    continue
+            cur_cells.append((style, ch, cw))
             cur_w += cw
 
-    lines.append(cur)
+    lines.append(_coalesce_line(cur_prefix, cur_cells))
     return lines
 
 
 def _inline_clean_to_fragments(text: str, base_style: str = "class:text") -> StyleAndTextTuples:
-    """将单行行内 Markdown 清洗为 prompt_toolkit styled fragments（支持加粗、行内代码、链接）。"""
+    """将单行行内 Markdown 清洗为 prompt_toolkit styled fragments（支持加粗、行内代码、链接与 LaTeX 数学公式）。"""
+    import widget_math_render as _wmr
+
     out: StyleAndTextTuples = []
 
+    _MATH_SLOT_RE = re.compile(r"\ue010(\d+)\ue011")
+
     def _parse_plain(seg: str) -> None:
-        seg = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", seg)
-        pos = 0
-        for m in re.finditer(r"(\*\*([^*\n]+?)\*\*|__([^_\n]+?)__)", seg):
-            if m.start() > pos:
-                chunk = seg[pos : m.start()]
+        if not seg:
+            return
+        # Shield inline math tokens first so `*` / `**` / `_` inside `$A^* + B^*$` never collide with Markdown emphasis
+        math_slots: list[str] = []
+        shielded_parts: list[str] = []
+        for is_math, m_txt in _wmr.split_inline_math_segments(seg):
+            if is_math:
+                slot_id = len(math_slots)
+                math_slots.append(m_txt)
+                shielded_parts.append(f"\ue010{slot_id}\ue011")
+            else:
+                shielded_parts.append(m_txt)
+        work = "".join(shielded_parts)
+
+        def _emit_with_math_slots(chunk: str, style_to_use: str) -> None:
+            if not chunk:
+                return
+            last = 0
+            for sm in _MATH_SLOT_RE.finditer(chunk):
+                if sm.start() > last:
+                    out.append((style_to_use, chunk[last : sm.start()]))
+                m_val = math_slots[int(sm.group(1))]
+                if m_val:
+                    st = "class:math bold" if "bold" in style_to_use else "class:math"
+                    out.append((st, m_val))
+                last = sm.end()
+            if last < len(chunk):
+                out.append((style_to_use, chunk[last:]))
+
+        work = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", work)
+        pos_p = 0
+        for m in re.finditer(r"(\*\*([^*\n]+?)\*\*|__([^_\n]+?)__)", work):
+            if m.start() > pos_p:
+                chunk = work[pos_p : m.start()]
                 chunk = re.sub(
                     r"(?<![A-Za-z0-9\\*])\*([^\s*][^*\n]*?[^\s*]|[^\s*])\*(?![A-Za-z0-9*])",
                     r"\1",
                     chunk,
                 )
-                if chunk:
-                    out.append((base_style, chunk))
+                _emit_with_math_slots(chunk, base_style)
             bold_txt = m.group(2) if m.group(2) is not None else (m.group(3) or "")
-            out.append(("class:bold", bold_txt))
-            pos = m.end()
-        if pos < len(seg):
-            tail = seg[pos:]
+            _emit_with_math_slots(bold_txt, "class:bold")
+            pos_p = m.end()
+        if pos_p < len(work):
+            tail = work[pos_p:]
             tail = re.sub(
                 r"(?<![A-Za-z0-9\\*])\*([^\s*][^*\n]*?[^\s*]|[^\s*])\*(?![A-Za-z0-9*])",
                 r"\1",
                 tail,
             )
-            if tail:
-                out.append((base_style, tail))
+            _emit_with_math_slots(tail, base_style)
 
     pos = 0
     for m in re.finditer(r"`([^`\n]+)`", text):
@@ -733,13 +802,28 @@ def _render_markdown_table(table_lines: list[str], width: int) -> list[StyleAndT
 
     ncols = max(len(r) for r in rows)
     norm_rows = [r + [""] * (ncols - len(r)) for r in rows]
-    clean_rows = [[ga.render_inline_clean(c, ga.AnsiPalette("never")) for c in r] for r in norm_rows]
+    styled_grid: list[list[StyleAndTextTuples]] = []
+    for r_idx, row_cells in enumerate(norm_rows):
+        is_hdr = has_header and r_idx == 0
+        styled_row: list[StyleAndTextTuples] = []
+        for cell_raw in row_cells:
+            styled_row.append(
+                [("class:table.header", ga.render_inline_clean(cell_raw, ga.AnsiPalette("never")))]
+                if is_hdr
+                else _inline_clean_to_fragments(cell_raw)
+            )
+        styled_grid.append(styled_row)
 
-    raw_widths = [max(3, max(_fragments_width([("", r[c])]) for r in clean_rows)) for c in range(ncols)]
-    avail = max(20, width - 4 - (ncols * 3 + 1))
+    raw_widths = [max(3, max(_fragments_width(r[c]) for r in styled_grid)) for c in range(ncols)]
+    avail = max(ncols * 3, width - 4 - (ncols * 3 + 1))
     total_w = sum(raw_widths)
     if total_w > avail and total_w > 0:
-        col_widths = [max(4, int(w * avail / total_w)) for w in raw_widths]
+        col_widths = [max(3, int(w * avail / total_w)) for w in raw_widths]
+        while sum(col_widths) > avail:
+            widest_i = max(range(ncols), key=lambda idx_c: col_widths[idx_c])
+            if col_widths[widest_i] <= 2:
+                break
+            col_widths[widest_i] -= 1
     else:
         col_widths = raw_widths
 
@@ -748,16 +832,9 @@ def _render_markdown_table(table_lines: list[str], width: int) -> list[StyleAndT
     bot_border = "└" + "┴".join("─" * (w + 2) for w in col_widths) + "┘"
 
     out: list[StyleAndTextTuples] = [[("class:text", "  "), ("class:table.border", top_border)]]
-    for r_idx, row_cells in enumerate(norm_rows):
+    for r_idx, styled_row in enumerate(styled_grid):
         is_hdr = has_header and r_idx == 0
-        cell_wrapped: list[list[StyleAndTextTuples]] = []
-        for c_idx, cell_raw in enumerate(row_cells):
-            frags = (
-                [("class:table.header", ga.render_inline_clean(cell_raw, ga.AnsiPalette("never")))]
-                if is_hdr
-                else _inline_clean_to_fragments(cell_raw)
-            )
-            cell_wrapped.append(_wrap_styled_fragments(frags, col_widths[c_idx]))
+        cell_wrapped = [_wrap_styled_fragments(styled_row[c_idx], col_widths[c_idx]) for c_idx in range(ncols)]
         max_sub = max(len(cw) for cw in cell_wrapped)
         for sub_i in range(max_sub):
             line_frags: StyleAndTextTuples = [("class:text", "  "), ("class:table.border", "│")]
@@ -794,7 +871,9 @@ def _render_answer_text_lines(
             out_lines.extend(_wrap_styled_fragments([("class:text", raw_line)], width, first_prefix=indent, cont_prefix=indent))
         return out_lines
 
-    norm_text = ga._normalize_unfenced_svgs_for_render(text)
+    import widget_math_render as _wmr
+
+    norm_text = ga._normalize_unfenced_svgs_for_render(_wmr.normalize_template_widgets_for_render(text))
     raw_lines = norm_text.splitlines()
     i = 0
     n = len(raw_lines)
@@ -803,8 +882,10 @@ def _render_answer_text_lines(
         raw_line = raw_lines[i]
         fence = re.match(r"^\s*```(.*)$", raw_line)
         if fence:
-            code_block_seq += 1
             lang = fence.group(1).strip().split()[0] if fence.group(1).strip() else ""
+            is_agx_widget = lang.lower() == "agx-widget"
+            if not is_agx_widget:
+                code_block_seq += 1
             code_buf: list[str] = []
             closed = False
             i += 1
@@ -815,6 +896,12 @@ def _render_answer_text_lines(
                     break
                 code_buf.append(raw_lines[i])
                 i += 1
+            if is_agx_widget:
+                try:
+                    out_lines.extend(_wmr.render_widget_ptk_lines("\n".join(code_buf), width=width, indent="  "))
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
             rendered_svg_lines: list[StyleAndTextTuples] = []
             if closed and lang.lower() in ("svg", "xml", "html", ""):
                 try:
@@ -847,6 +934,16 @@ def _render_answer_text_lines(
                 out_lines.extend(rendered_svg_lines)
             else:
                 out_lines.extend(_render_code_block_box(code_buf, lang, width, closed=closed, block_index=code_block_seq))
+            continue
+
+        # 检测独立块级 LaTeX 数学公式 (`$$...$$` 或 `\[...\]`，支持单行与多行)
+        disp_math = _wmr.extract_display_math_block(raw_lines, i)
+        if disp_math is not None:
+            math_u, next_i = disp_math
+            m_pref: StyleAndTextTuples = [("class:math.rail", "  │  ")]
+            for m_line in math_u.splitlines() or [math_u]:
+                out_lines.extend(_wrap_styled_fragments([("class:math bold", m_line)], width, first_prefix=m_pref, cont_prefix=m_pref))
+            i = next_i
             continue
 
         # 检测连续 Markdown 表格块

@@ -364,8 +364,65 @@ def pick_primary_prompt(prompts: list[dict[str, Any]]) -> dict[str, Any] | None:
     return prompts[0] if prompts else None
 
 
+_GENERATE_WIDGET_TAG_RE = re.compile(
+    r"<GenerateWidget\b(?P<attrs>(?:[^>\"']|\"[^\"]*\"|'[^']*')*)>(?P<body>[\s\S]*?)</GenerateWidget\s*>",
+    re.IGNORECASE,
+)
+
+
+def _extract_miniapp_artifacts_from_cand(cand: list[Any]) -> dict[str, str]:
+    """Extract `{component_placeholder_id: html_source}` from `hNvQHb` `cand[41]` Generative UI mini-apps."""
+    out: dict[str, str] = {}
+    if len(cand) <= 41 or not isinstance(cand[41], list):
+        return out
+    for entry in cand[41]:
+        if isinstance(entry, list) and len(entry) > 4 and isinstance(entry[0], str) and entry[0].strip():
+            pid = entry[0].strip()
+            html_body = entry[4] if isinstance(entry[4], str) else ""
+            if not html_body and len(entry) > 14 and isinstance(entry[14], list) and entry[14] and isinstance(entry[14][0], str):
+                html_body = entry[14][0]
+            if html_body.strip():
+                out[pid] = html_body.strip()
+    return out
+
+
+def inject_miniapp_artifacts_into_widgets(raw_text: str, artifact_map: dict[str, str]) -> str:
+    """Hydrate `<GenerateWidget component_placeholder_id="...">` placeholders with compiled HTML payloads from `cand[41]`."""
+    if not raw_text or not artifact_map or "<generatewidget" not in raw_text.lower():
+        return raw_text
+
+    def _sub_gw(m: re.Match[str]) -> str:
+        attrs_raw = m.group("attrs") or ""
+        body_raw = m.group("body") or ""
+        if "<html" in body_raw.lower() or "<!doctype" in body_raw.lower() or "<svg" in body_raw.lower():
+            return m.group(0)
+        attrs = _parse_xml_attrs(attrs_raw)
+        pid = attrs.get("component_placeholder_id") or attrs.get("id") or ""
+        if not pid or pid not in artifact_map:
+            return m.group(0)
+        artifact_html = artifact_map[pid]
+        # Preserve original spec text inside an HTML comment so no semantic spec is lost
+        spec_comment = ""
+        if body_raw.strip():
+            safe_spec = body_raw.strip().replace("--", "—")
+            spec_comment = f"\n<!-- agx-widget-spec:\n{safe_spec}\n-->\n"
+        return f"<GenerateWidget{attrs_raw}>\n{artifact_html}{spec_comment}\n</GenerateWidget>"
+
+    return _GENERATE_WIDGET_TAG_RE.sub(_sub_gw, raw_text)
+
+
+def _has_unhydrated_generate_widget(raw_text: str) -> bool:
+    if "<generatewidget" not in raw_text.lower():
+        return False
+    for m in _GENERATE_WIDGET_TAG_RE.finditer(raw_text):
+        body_low = (m.group("body") or "").lower()
+        if "<html" not in body_low and "<!doctype" not in body_low and "<svg" not in body_low:
+            return True
+    return False
+
+
 def needs_card_hydration(summary: dict[str, Any]) -> bool:
-    """判断本轮流式响应是否需要通过 hNvQHb 补全 151/154 交互选择卡片。"""
+    """判断本轮流式响应是否需要通过 hNvQHb 补全 151/154 交互选择卡片或 GenerateWidget HTML 微应用载荷。"""
     if not isinstance(summary, dict) or not summary.get("conversationId"):
         return False
     if summary.get("errors"):
@@ -378,6 +435,8 @@ def needs_card_hydration(summary: dict[str, Any]) -> bool:
     if not stripped:
         return True
     if ACTION_CARD_URL_RE.search(raw_text):
+        return True
+    if _has_unhydrated_generate_widget(raw_text):
         return True
     if "您确定要继续执行此操作吗" in stripped or "Are you sure you want to proceed" in stripped:
         return True
@@ -527,6 +586,9 @@ def fetch_conversation_turns(
                 thoughts = _extract_thoughts_from_cand(cand)
                 if len(cand) > 12 and cand[12] is not None:
                     card_prompts.extend(extract_prompts_from_card_container(cand[12]))
+                miniapp_map = _extract_miniapp_artifacts_from_cand(cand)
+                if miniapp_map and raw_ans:
+                    raw_ans = inject_miniapp_artifacts_into_widgets(raw_ans, miniapp_map)
 
         display_text, xml_prompts = extract_prompts_from_text(raw_ans)
         all_prompts = card_prompts + xml_prompts
@@ -662,12 +724,14 @@ def hydrate_summary_interactive_prompts(
                 summary["interactive_prompts"] = card_prompts + [
                     p for p in prompts if p.get("kind") not in ("questionnaire", "action_card")
                 ]
-            if not summary.get("text") and target_turn.get("assistant_text"):
-                summary["text"] = str(target_turn["assistant_text"])
-                d_txt, more_xml = extract_prompts_from_text(summary["text"])
-                summary["display_text"] = d_txt
-                if more_xml and not any(p.get("kind") == "elicitations" for p in summary["interactive_prompts"]):
-                    summary["interactive_prompts"].extend(more_xml)
+            if (not summary.get("text") or _has_unhydrated_generate_widget(str(summary.get("text") or ""))) and target_turn.get("assistant_text"):
+                cand_txt = str(target_turn["assistant_text"])
+                if not summary.get("text") or not _has_unhydrated_generate_widget(cand_txt):
+                    summary["text"] = cand_txt
+                    d_txt, more_xml = extract_prompts_from_text(summary["text"])
+                    summary["display_text"] = d_txt
+                    if more_xml and not any(p.get("kind") == "elicitations" for p in summary["interactive_prompts"]):
+                        summary["interactive_prompts"].extend(more_xml)
             if target_turn.get("requestId") and not summary.get("requestId"):
                 summary["requestId"] = str(target_turn["requestId"])
             if target_turn.get("responseId") and not summary.get("responseId"):

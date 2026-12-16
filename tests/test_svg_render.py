@@ -288,9 +288,9 @@ class TestSvgRenderPipeline(unittest.TestCase):
         # CLI path also renders diagram and v2 cache files with 0600 permissions
         cli_out = agx_cli.render_clean_text(md, agx_cli.AnsiPalette("never"))
         self.assertIn("核心主路径", cli_out)
-        self.assertIn("svg-v2-", cli_out)
+        self.assertIn(f"svg-{sr._SVG_RASTER_CACHE_VERSION}-", cli_out)
         cache_dir = Path(self._tmp.name) / "agx" / "svg"
-        pngs = list(cache_dir.glob("svg-v2-*.png"))
+        pngs = list(cache_dir.glob(f"svg-{sr._SVG_RASTER_CACHE_VERSION}-*.png"))
         self.assertTrue(pngs)
         self.assertEqual(stat.S_IMODE(pngs[0].stat().st_mode), 0o600)
 

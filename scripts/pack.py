@@ -41,6 +41,7 @@ MODULES = (
     "tui_app.py",
     "user_config.py",
     "vertex_gateway.py",
+    "widget_math_render.py",
 )
 
 BASH_TEMPLATE = """#!/usr/bin/env bash
