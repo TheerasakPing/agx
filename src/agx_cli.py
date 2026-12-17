@@ -5670,6 +5670,9 @@ def chat_webchannel_mode(
         routing_variant_id=meta["routing_variant_id"],
     )
     sapisid_auth = compute_sapisidhash(cookies) if cookies else ""
+    if not sapisid_auth and is_ego_browser_enabled(state):
+        import ego_browser
+        sapisid_auth = ego_browser.compute_sapisidhash()
 
     if not interactive:
         print_effective_chat_meta("webchannel", meta, palette=pal)
@@ -5874,6 +5877,70 @@ def chat_webchannel_mode(
                         f"{endpoint}?gsessionid={gsid_q}&VER=8&RID=rpc&SID={sid_q}"
                         f"&AID={last_aid}&CI=0&TYPE=xmlhttp&%24httpHeaders={encoded_auth_hdrs}&t={back_attempt + 1}{authuser_qs}"
                     )
+                    if is_ego_browser_enabled(state):
+                        import ego_browser
+                        if not sent_forward:
+                            forward_url = (
+                                f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
+                                f"&RID={base_rid + 1}&AID={last_aid}&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+                            )
+                            post_body = (
+                                "count=2&ofs=0"
+                                f"&req0___data__={urllib.parse.quote(req0, safe='')}"
+                                f"&req1___data__={urllib.parse.quote(req1, safe='')}"
+                            )
+                            exchange = ego_browser.webchannel_exchange(
+                                back_url,
+                                forward_url,
+                                headers=form_headers,
+                                body=post_body,
+                                timeout=max(10, wc_idle_to),
+                            )
+                            forward_status = str(exchange.get("status", ""))
+                            if forward_status != "200":
+                                err_msg = i18n.tr(
+                                    f"WebChannel forward request failed (HTTP {forward_status or 'unknown'}): "
+                                    f"{str(exchange.get('body') or '')[:300]}"
+                                )
+                                print(err_msg, file=sys.stderr)
+                                if result_out is not None:
+                                    result_out.update({
+                                        "failed": True,
+                                        "http_status": forward_status or "502",
+                                        "summary": {"errors": [{"code": int(forward_status) if forward_status.isdigit() else 502, "message": err_msg}], "text": "", "thoughts": []},
+                                    })
+                                return 1
+                            sent_forward = True
+                            back_result = exchange.get("backchannel") or {}
+                        else:
+                            back_result = ego_browser.request(
+                                back_url,
+                                method="GET",
+                                headers=base_headers,
+                                timeout=max(10, wc_idle_to),
+                            )
+                        back_body = str(back_result.get("body") or "")
+                        if back_result.get("error") and not back_body:
+                            print(
+                                f"Ego Lite WebChannel backchannel: {str(back_result.get('error'))[:300]}",
+                                file=sys.stderr,
+                            )
+                            break
+                        if back_body:
+                            raw_chunks.append(back_body)
+                            frames, buf = parse_webchannel_frames(buf + back_body)
+                            if _consume_frames(frames) and not saw_terminal:
+                                idle_deadline = time.monotonic() + float(wc_idle_to)
+                            if buf.strip():
+                                rem_frames, buf = parse_webchannel_frames(buf)
+                                if _consume_frames(rem_frames) and not saw_terminal:
+                                    idle_deadline = time.monotonic() + float(wc_idle_to)
+                        if saw_terminal:
+                            break
+                        if time.monotonic() >= min(idle_deadline, wall_deadline):
+                            timed_out = True
+                            break
+                        continue
                     back_cfg = _build_curl_config(
                         url=back_url,
                         method="GET",

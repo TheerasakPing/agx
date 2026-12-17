@@ -1,4 +1,4 @@
-﻿import json
+import json
 import os
 import re
 import subprocess
@@ -16,6 +16,16 @@ class EgoBrowserBridgeTests(unittest.TestCase):
         with patch("ego_browser._find_executable") as find:
             with self.assertRaises(ValueError):
                 ego_browser.request("https://attacker.example/session")
+            find.assert_not_called()
+
+    def test_allows_only_trusted_gemini_pa_origin(self):
+        self.assertIn("https://geminiweb-pa.clients6.google.com", ego_browser.ALLOWED_REQUEST_ORIGINS)
+        self.assertIn("https://push.clients6.google.com", ego_browser.ALLOWED_REQUEST_ORIGINS)
+        self.assertIn("https://contribution-qw.usercontent.google.com", ego_browser.ALLOWED_REQUEST_ORIGINS)
+        self.assertIn("https://contribution-rt.usercontent.google.com", ego_browser.ALLOWED_REQUEST_ORIGINS)
+        with patch("ego_browser._find_executable") as find:
+            with self.assertRaises(ValueError):
+                ego_browser.request("https://evil-geminiweb-pa.clients6.google.com/execute")
             find.assert_not_called()
 
     def test_request_payload_never_contains_cookie_header(self):
@@ -55,8 +65,38 @@ class EgoBrowserBridgeTests(unittest.TestCase):
         source = ego_browser._runner_source("D:/tmp/request.json", "D:/tmp/response.json")
         self.assertIn('credentials: "include"', source)
         self.assertIn('key === "cookie"', source)
-        self.assertIn('target.origin !== "https://gemini.google.com"', source)
-        self.assertIn("redirected outside the allowed origin", source)
+        self.assertIn('"https://geminiweb-pa.clients6.google.com"', source)
+        self.assertIn("trusted Gemini allowlist", source)
+        self.assertIn("req.authProbe", source)
+        self.assertIn("crypto.subtle.digest", source)
+        self.assertIn("req.backchannelUrl", source)
+        self.assertIn("window.__agxBackchannelState", source)
+        self.assertIn("credentials: \"include\"", source)
+
+    def test_sapisidhash_is_computed_in_page_and_only_signature_returns(self):
+        expected = "SAPISIDHASH 123456_deadbeef"
+        with patch("ego_browser.request", return_value={"authHeader": expected}) as request:
+            result = ego_browser.compute_sapisidhash()
+        self.assertEqual(result, expected)
+        request.assert_called_once_with(
+            "https://gemini.google.com/app",
+            method="GET",
+            timeout=15,
+            auth_probe=True,
+        )
+
+    def test_webchannel_exchange_uses_one_browser_task_for_both_directions(self):
+        expected = {"status": 200, "body": "ok", "backchannel": {"status": 200, "body": "frame"}}
+        with patch("ego_browser.request", return_value=expected) as request:
+            result = ego_browser.webchannel_exchange(
+                "https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?RID=rpc",
+                "https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream?RID=1",
+                headers=["Content-Type: application/x-www-form-urlencoded"],
+                body="count=1",
+                timeout=20,
+            )
+        self.assertEqual(result, expected)
+        request.assert_called_once()
 
     def test_run_curl_request_uses_ego_browser_transport(self):
         expected = {

@@ -18,6 +18,13 @@ from pathlib import Path
 from typing import Any
 
 ORIGIN = "https://gemini.google.com"
+ALLOWED_REQUEST_ORIGINS = frozenset({
+    ORIGIN,
+    "https://geminiweb-pa.clients6.google.com",
+    "https://push.clients6.google.com",
+    "https://contribution-qw.usercontent.google.com",
+    "https://contribution-rt.usercontent.google.com",
+})
 TASK_SPACE_NAME = "AGX Browser Provider"
 _LOCK = threading.RLock()
 
@@ -93,11 +100,35 @@ try {{
   const current = new URL(await page.url());
   if (current.origin !== {json.dumps(ORIGIN)}) await page.goto({json.dumps(ORIGIN + "/app")});
   const target = new URL(req.url);
-  if (target.origin !== {json.dumps(ORIGIN)} || target.protocol !== "https:") {{
-    throw new Error("Only HTTPS requests to gemini.google.com are allowed.");
+  if (target.protocol !== "https:" || !{json.dumps(sorted(ALLOWED_REQUEST_ORIGINS))}.includes(target.origin)) {{
+    throw new Error("Request origin is not in the trusted Gemini allowlist.");
   }}
-  const headers = {{}};
-  for (const [name, value] of Object.entries(req.headers || {{}})) {{
+  if (req.authProbe) {{
+    const authHeader = await page.evaluate(async (origin) => {{
+      const cookies = Object.fromEntries(document.cookie.split(";").map((part) => {{
+        const index = part.indexOf("=");
+        return index < 0 ? [part.trim(), ""] : [part.slice(0, index).trim(), part.slice(index + 1)];
+      }}).filter(([key]) => key));
+      const ts = Math.floor(Date.now() / 1000);
+      const sources = [
+        ["SAPISIDHASH", cookies.SAPISID || cookies["__Secure-3PAPISID"] || ""],
+        ["SAPISID1PHASH", cookies["__Secure-1PAPISID"] || ""],
+        ["SAPISID3PHASH", cookies["__Secure-3PAPISID"] || ""],
+      ];
+      const parts = [];
+      for (const [prefix, value] of sources) {{
+        if (!value) continue;
+        const input = new TextEncoder().encode(String(ts) + " " + value + " " + origin);
+        const digest = await crypto.subtle.digest("SHA-1", input);
+        const hex = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+        parts.push(prefix + " " + ts + "_" + hex);
+      }}
+      return parts.join(" ");
+    }}, {json.dumps(ORIGIN)});
+    result = {{authHeader}};
+  }} else {{
+    const headers = {{}};
+    for (const [name, value] of Object.entries(req.headers || {{}})) {{
     const key = name.toLowerCase();
     if (key === "cookie" || key === "host" || key === "origin" ||
         key === "referer" || key === "content-length" ||
@@ -113,21 +144,94 @@ try {{
     timeout: Math.max(1000, Number(req.timeoutMs) || 30000)
   }};
   if (req.bodyBase64) options.body = Buffer.from(req.bodyBase64, "base64").toString("utf8");
-  const response = await page.fetch(target.href, options);
-  const finalUrl = new URL(response.url || target.href);
-  if (finalUrl.origin !== {json.dumps(ORIGIN)}) {{
-    throw new Error("Gemini session redirected outside the allowed origin; sign in again in Ego Lite.");
-  }}
-  const responseHeaders = response.headers && typeof response.headers.entries === "function"
+  const allowedOrigins = {json.dumps(sorted(ALLOWED_REQUEST_ORIGINS))};
+  const responseHeadersOf = (response) => response.headers && typeof response.headers.entries === "function"
     ? Object.fromEntries(response.headers.entries())
     : (response.headers || {{}});
-  result = {{
-    status: Number(response.status),
-    statusText: String(response.statusText || ""),
-    url: finalUrl.href,
-    headers: responseHeaders,
-    body: String(response.body ?? "")
-  }};
+  if (req.backchannelUrl) {{
+    const backTarget = new URL(req.backchannelUrl);
+    if (backTarget.protocol !== "https:" || !allowedOrigins.includes(backTarget.origin)) {{
+      throw new Error("Backchannel origin is not in the trusted Gemini allowlist.");
+    }}
+    await page.evaluate(({{url, headers, timeoutMs}}) => {{
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      window.__agxBackchannelState = {{done: false, result: null}};
+      window.__agxBackchannelPromise = (async () => {{
+        let status = 0;
+        let statusText = "";
+        let finalUrl = url;
+        let body = "";
+        try {{
+          const response = await fetch(url, {{method: "GET", headers, credentials: "include", redirect: "follow", signal: controller.signal}});
+          status = response.status;
+          statusText = response.statusText;
+          finalUrl = response.url || url;
+          const reader = response.body?.getReader();
+          if (reader) {{
+            const decoder = new TextDecoder();
+            while (true) {{
+              const item = await reader.read();
+              if (item.done) break;
+              body += decoder.decode(item.value, {{stream: true}});
+            }}
+            body += decoder.decode();
+          }}
+          return {{status, statusText, url: finalUrl, body}};
+        }} catch (error) {{
+          return {{status, statusText, url: finalUrl, body, error: String(error?.message || error).slice(0, 300)}};
+        }} finally {{
+          clearTimeout(timer);
+        }}
+      }})().then((value) => {{
+        window.__agxBackchannelState = {{done: true, result: value}};
+        return value;
+      }});
+      return true;
+    }}, {{url: backTarget.href, headers, timeoutMs: Math.max(1000, Number(req.timeoutMs) || 30000)}});
+    const forwardResponse = await page.fetch(target.href, options);
+    const forwardUrl = new URL(forwardResponse.url || target.href);
+    if (forwardUrl.protocol !== "https:" || !allowedOrigins.includes(forwardUrl.origin)) {{
+      throw new Error("Forward request redirected outside the trusted Gemini allowlist.");
+    }}
+    let backchannel = null;
+    const pollDeadline = Date.now() + Math.max(1000, Number(req.timeoutMs) || 30000) + 5000;
+    while (Date.now() < pollDeadline) {{
+      const state = await page.evaluate(() => window.__agxBackchannelState || {{done: false, result: null}});
+      if (state.done) {{
+        backchannel = state.result;
+        break;
+      }}
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }}
+    if (!backchannel) throw new Error("Timed out waiting for the Gemini WebChannel backchannel.");
+    const backUrl = new URL(backchannel.url || backTarget.href);
+    if (backUrl.protocol !== "https:" || !allowedOrigins.includes(backUrl.origin)) {{
+      throw new Error("Backchannel redirected outside the trusted Gemini allowlist.");
+    }}
+    result = {{
+      status: Number(forwardResponse.status),
+      statusText: String(forwardResponse.statusText || ""),
+      url: forwardUrl.href,
+      headers: responseHeadersOf(forwardResponse),
+      body: String(forwardResponse.body ?? ""),
+      backchannel
+    }};
+  }} else {{
+    const response = await page.fetch(target.href, options);
+    const finalUrl = new URL(response.url || target.href);
+    if (finalUrl.protocol !== "https:" || !allowedOrigins.includes(finalUrl.origin)) {{
+      throw new Error("Gemini session redirected outside the trusted allowlist; sign in again in Ego Lite.");
+    }}
+    result = {{
+      status: Number(response.status),
+      statusText: String(response.statusText || ""),
+      url: finalUrl.href,
+      headers: responseHeadersOf(response),
+      body: String(response.body ?? "")
+    }};
+  }}
+  }}
 }} catch (error) {{
   result = {{ error: String(error?.message || error).slice(0, 600) }};
 }} finally {{
@@ -150,11 +254,14 @@ def request(
     headers: list[str] | None = None,
     body: str | bytes | None = None,
     timeout: int = 30,
+    backchannel_url: str | None = None,
+    auth_probe: bool = False,
 ) -> dict[str, Any]:
     """Run one allowlisted Gemini request in the logged-in Ego Lite Page."""
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != "https" or parsed.hostname != "gemini.google.com":
-        raise ValueError("Ego Browser Provider only supports https://gemini.google.com.")
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    if parsed.scheme != "https" or origin not in ALLOWED_REQUEST_ORIGINS:
+        raise ValueError("Ego Browser Provider only supports trusted Gemini HTTPS origins.")
     clean_headers: dict[str, str] = {}
     for line in headers or []:
         if ":" not in line:
@@ -163,6 +270,11 @@ def request(
         if name.strip().lower() == "cookie":
             continue
         clean_headers[name.strip()] = value.strip()
+    if backchannel_url:
+        back = urllib.parse.urlsplit(backchannel_url)
+        back_origin = f"{back.scheme}://{back.netloc}"
+        if back.scheme != "https" or back_origin not in ALLOWED_REQUEST_ORIGINS:
+            raise ValueError("Ego Browser Provider only supports trusted Gemini HTTPS origins.")
     raw_body = body.encode("utf-8") if isinstance(body, str) else body
     req = {
         "url": url,
@@ -170,6 +282,8 @@ def request(
         "headers": clean_headers,
         "bodyBase64": base64.b64encode(raw_body).decode("ascii") if raw_body is not None else "",
         "timeoutMs": max(1000, int(timeout) * 1000),
+        "backchannelUrl": backchannel_url or "",
+        "authProbe": bool(auth_probe),
     }
     base = _base_dir()
     with _LOCK:
@@ -205,9 +319,40 @@ def request(
                 if proc.returncode != 0 or not isinstance(result, dict) or result.get("error"):
                     detail = str(result.get("error") if isinstance(result, dict) else "Invalid bridge response")
                     raise RuntimeError(f"Ego Lite browser request failed: {detail[:500]}")
+                if auth_probe:
+                    if not isinstance(result.get("authHeader"), str):
+                        raise RuntimeError("Ego Lite returned an invalid authentication probe.")
+                    return result
                 if not isinstance(result.get("status"), int) or not isinstance(result.get("body"), str):
                     raise RuntimeError("Ego Lite returned an invalid HTTP response.")
                 return result
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
+
+
+def webchannel_exchange(
+    backchannel_url: str,
+    forward_url: str,
+    *,
+    headers: list[str] | None = None,
+    body: str | bytes | None = None,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Send a WebChannel forward request while consuming its backchannel in the same Ego Lite Page."""
+    return request(
+        forward_url,
+        method="POST",
+        headers=headers,
+        body=body,
+        timeout=timeout,
+        backchannel_url=backchannel_url,
+    )
+
+
+def compute_sapisidhash(origin: str = ORIGIN) -> str:
+    """Compute the short-lived SAPISIDHASH inside the authenticated page; raw cookies never leave the page."""
+    if origin.rstrip("/") != ORIGIN:
+        raise ValueError("Ego Lite authentication signatures are scoped to the Gemini origin.")
+    result = request(ORIGIN + "/app", method="GET", timeout=15, auth_probe=True)
+    return str(result.get("authHeader") or "")
