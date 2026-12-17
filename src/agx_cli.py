@@ -2252,7 +2252,7 @@ def upload_scotty_blob(
     """通过 Google Scotty resumable upload 上传媒体字节并返回 blobId（内置账号级 SHA-256 TTL 缓存）。"""
     if not data:
         raise ValueError("Cannot upload empty media payload.")
-    if not cookie_str:
+    if not cookie_str and not is_ego_browser_enabled(state):
         raise ScottyUploadError(401, "Missing session cookie for Scotty media upload.")
 
     norm_mime = str(mime_type or "image/png").split(";", 1)[0].strip().lower() or "image/png"
@@ -2475,7 +2475,7 @@ def upload_media_attachments(
     """批量上传媒体项并构造 BG3 query.attachments 列表（401/403 时尝试自动续期会话重试一次）。"""
     if not media_items:
         return []
-    if not cookie_str:
+    if not cookie_str and not is_ego_browser_enabled(state):
         raise ScottyUploadError(401, "Missing session cookie for Scotty media upload.")
 
     def _upload_all(cur_state: dict[str, Any], cur_cookie: str, *, use_cache: bool = True) -> list[dict[str, Any]]:
@@ -5824,6 +5824,23 @@ def chat_webchannel_mode(
                                 saw_terminal = True
         return got_business_event
 
+    ego_streamed_chunks = 0
+
+    def _on_ego_backchannel_chunk(chunk: str) -> bool:
+        nonlocal buf, ego_streamed_chunks, idle_deadline
+        if not isinstance(chunk, str) or not chunk:
+            return False
+        ego_streamed_chunks += 1
+        raw_chunks.append(chunk)
+        frames, buf = parse_webchannel_frames(buf + chunk)
+        if _consume_frames(frames) and not saw_terminal:
+            idle_deadline = time.monotonic() + float(wc_idle_to)
+        if buf.strip():
+            rem_frames, buf = parse_webchannel_frames(buf)
+            if _consume_frames(rem_frames) and not saw_terminal:
+                idle_deadline = time.monotonic() + float(wc_idle_to)
+        return saw_terminal
+
     sid = ""
     try:
         if interactive:
@@ -5895,6 +5912,7 @@ def chat_webchannel_mode(
                                 headers=form_headers,
                                 body=post_body,
                                 timeout=max(10, wc_idle_to),
+                                on_chunk=_on_ego_backchannel_chunk,
                             )
                             forward_status = str(exchange.get("status", ""))
                             if forward_status != "200":
@@ -5926,7 +5944,8 @@ def chat_webchannel_mode(
                                 file=sys.stderr,
                             )
                             break
-                        if back_body:
+                        if back_body and ego_streamed_chunks == 0:
+                            # Compatibility fallback for non-streaming bridge responses.
                             raw_chunks.append(back_body)
                             frames, buf = parse_webchannel_frames(buf + back_body)
                             if _consume_frames(frames) and not saw_terminal:

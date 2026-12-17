@@ -71,6 +71,12 @@ class EgoBrowserBridgeTests(unittest.TestCase):
         self.assertIn("crypto.subtle.digest", source)
         self.assertIn("req.backchannelUrl", source)
         self.assertIn("window.__agxBackchannelState", source)
+        self.assertIn("window.__agxBackchannelState.chunks.push(text)", source)
+        self.assertIn("req.eventPath", source)
+        self.assertIn("req.cancelPath", source)
+        self.assertIn("__agxBackchannelController?.abort()", source)
+        self.assertIn("req.bodyIsBinary", source)
+        self.assertIn("new Uint8Array(binary.length)", source)
         self.assertIn("credentials: \"include\"", source)
 
     def test_sapisidhash_is_computed_in_page_and_only_signature_returns(self):
@@ -97,6 +103,15 @@ class EgoBrowserBridgeTests(unittest.TestCase):
             )
         self.assertEqual(result, expected)
         request.assert_called_once()
+
+    def test_attachment_upload_uses_ego_session_without_exported_cookie(self):
+        media = {"data": b"\\x89PNG\\r\\n\\x1a\\n", "mime_type": "image/png", "filename": "smoke.png"}
+        with patch.dict(os.environ, {"AGX_AUTH_PROVIDER": "ego-browser"}):
+            with patch.object(agx, "upload_scotty_blob", return_value="synthetic-blob") as upload:
+                result = agx.upload_media_attachments([media], {"email": "test@example.invalid"}, "")
+        self.assertEqual(result[0]["blob"]["blobId"], "synthetic-blob")
+        upload.assert_called_once()
+        self.assertEqual(upload.call_args.args[3], "")
 
     def test_run_curl_request_uses_ego_browser_transport(self):
         expected = {

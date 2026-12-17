@@ -155,8 +155,9 @@ try {{
     }}
     await page.evaluate(({{url, headers, timeoutMs}}) => {{
       const controller = new AbortController();
+      window.__agxBackchannelController = controller;
       const timer = setTimeout(() => controller.abort(), timeoutMs);
-      window.__agxBackchannelState = {{done: false, result: null}};
+      window.__agxBackchannelState = {{done: false, result: null, chunks: []}};
       window.__agxBackchannelPromise = (async () => {{
         let status = 0;
         let statusText = "";
@@ -173,9 +174,17 @@ try {{
             while (true) {{
               const item = await reader.read();
               if (item.done) break;
-              body += decoder.decode(item.value, {{stream: true}});
+              const text = decoder.decode(item.value, {{stream: true}});
+              if (text) {{
+                body += text;
+                window.__agxBackchannelState.chunks.push(text);
+              }}
             }}
-            body += decoder.decode();
+            const tail = decoder.decode();
+            if (tail) {{
+              body += tail;
+              window.__agxBackchannelState.chunks.push(tail);
+            }}
           }}
           return {{status, statusText, url: finalUrl, body}};
         }} catch (error) {{
@@ -195,14 +204,30 @@ try {{
       throw new Error("Forward request redirected outside the trusted Gemini allowlist.");
     }}
     let backchannel = null;
+    let emittedChunks = 0;
+    let cancelSent = false;
     const pollDeadline = Date.now() + Math.max(1000, Number(req.timeoutMs) || 30000) + 5000;
     while (Date.now() < pollDeadline) {{
-      const state = await page.evaluate(() => window.__agxBackchannelState || {{done: false, result: null}});
+      const state = await page.evaluate(() => window.__agxBackchannelState || {{done: false, result: null, chunks: []}});
+      const chunks = Array.isArray(state.chunks) ? state.chunks : [];
+      if (req.eventPath && chunks.length > emittedChunks) {{
+        for (const chunk of chunks.slice(emittedChunks)) {{
+          await fs.appendFile(req.eventPath, JSON.stringify(chunk) + "\\n", {{encoding: "utf8", mode: 0o600}});
+        }}
+      }}
+      emittedChunks = chunks.length;
+      if (req.cancelPath && !state.done && !cancelSent) {{
+        try {{
+          await fs.access(req.cancelPath);
+          cancelSent = true;
+          await page.evaluate(() => window.__agxBackchannelController?.abort());
+        }} catch {{}}
+      }}
       if (state.done) {{
         backchannel = state.result;
         break;
       }}
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => setTimeout(resolve, 40));
     }}
     if (!backchannel) throw new Error("Timed out waiting for the Gemini WebChannel backchannel.");
     const backUrl = new URL(backchannel.url || backTarget.href);
@@ -217,6 +242,25 @@ try {{
       body: String(forwardResponse.body ?? ""),
       backchannel
     }};
+  }} else if (req.bodyIsBinary) {{
+    const response = await page.evaluate(async ({{url, method, headers, bodyBase64}}) => {{
+      const binary = atob(bodyBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const res = await fetch(url, {{method, headers, body: bytes, credentials: "include", redirect: "follow"}});
+      return {{
+        status: res.status,
+        statusText: res.statusText,
+        url: res.url || url,
+        headers: Object.fromEntries(res.headers.entries()),
+        body: await res.text()
+      }};
+    }}, {{url: target.href, method: options.method, headers, bodyBase64: req.bodyBase64}});
+    const finalUrl = new URL(response.url || target.href);
+    if (finalUrl.protocol !== "https:" || !allowedOrigins.includes(finalUrl.origin)) {{
+      throw new Error("Binary upload redirected outside the trusted Gemini allowlist.");
+    }}
+    result = response;
   }} else {{
     const response = await page.fetch(target.href, options);
     const finalUrl = new URL(response.url || target.href);
@@ -256,6 +300,7 @@ def request(
     timeout: int = 30,
     backchannel_url: str | None = None,
     auth_probe: bool = False,
+    on_backchannel_chunk: Any = None,
 ) -> dict[str, Any]:
     """Run one allowlisted Gemini request in the logged-in Ego Lite Page."""
     parsed = urllib.parse.urlsplit(url)
@@ -281,6 +326,7 @@ def request(
         "method": method.upper(),
         "headers": clean_headers,
         "bodyBase64": base64.b64encode(raw_body).decode("ascii") if raw_body is not None else "",
+        "bodyIsBinary": isinstance(body, bytes),
         "timeoutMs": max(1000, int(timeout) * 1000),
         "backchannelUrl": backchannel_url or "",
         "authProbe": bool(auth_probe),
@@ -297,7 +343,13 @@ def request(
                 os.chmod(tmp_path, 0o700)
                 input_path = tmp_path / "request.json"
                 output_path = tmp_path / "response.json"
+                event_path = tmp_path / "events.jsonl"
+                cancel_path = tmp_path / "cancel"
                 runner_path = tmp_path / "runner.mjs"
+                if on_backchannel_chunk is not None and backchannel_url:
+                    req["eventPath"] = _windows_path(event_path)
+                    req["cancelPath"] = _windows_path(cancel_path)
+                    event_path.touch(mode=0o600)
                 input_path.write_text(json.dumps(req, ensure_ascii=False), encoding="utf-8")
                 runner_path.write_text(
                     _runner_source(_windows_path(input_path), _windows_path(output_path)),
@@ -308,15 +360,47 @@ def request(
                 script_url = "file:///" + urllib.parse.quote(_windows_path(runner_path), safe="/:")
                 eval_script = f"await import({json.dumps(script_url)})"
                 cli_timeout_ms = max(60000, min(600000, (int(timeout) + 20) * 1000))
-                proc = subprocess.run(
-                    [_find_executable(), "nodejs", "--session", "agx-browser-provider", "--timeout-ms", str(cli_timeout_ms), "-e", eval_script],
-                    capture_output=True, text=True, timeout=int(timeout) + 30, check=False,
-                )
+                command = [_find_executable(), "nodejs", "--session", "agx-browser-provider", "--timeout-ms", str(cli_timeout_ms), "-e", eval_script]
+                if on_backchannel_chunk is not None and backchannel_url:
+                    import time
+                    proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                    deadline = time.monotonic() + int(timeout) + 30
+                    event_offset = 0
+                    pending = ""
+                    while proc.poll() is None and time.monotonic() < deadline:
+                        if event_path.is_file():
+                            with event_path.open("r", encoding="utf-8") as events:
+                                events.seek(event_offset)
+                                pending += events.read()
+                                event_offset = events.tell()
+                            while "\n" in pending:
+                                line, pending = pending.split("\n", 1)
+                                if line:
+                                    should_stop = on_backchannel_chunk(json.loads(line))
+                                    if should_stop and not cancel_path.exists():
+                                        cancel_path.touch(mode=0o600)
+                        time.sleep(0.025)
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                        raise TimeoutError("Ego Lite streaming bridge exceeded its deadline.")
+                    stderr_text = proc.stderr.read() if proc.stderr else ""
+                    if event_path.is_file():
+                        with event_path.open("r", encoding="utf-8") as events:
+                            events.seek(event_offset)
+                            pending += events.read()
+                    for line in pending.splitlines():
+                        if line:
+                            on_backchannel_chunk(json.loads(line))
+                    proc_returncode, proc_stderr, proc_stdout = proc.returncode, stderr_text, ""
+                else:
+                    proc = subprocess.run(command, capture_output=True, text=True, timeout=int(timeout) + 30, check=False)
+                    proc_returncode, proc_stderr, proc_stdout = proc.returncode, proc.stderr, proc.stdout
                 if not output_path.is_file():
-                    detail = (proc.stderr or proc.stdout or "").strip()[:500]
+                    detail = (proc_stderr or proc_stdout or "").strip()[:500]
                     raise RuntimeError(f"Ego Lite browser request failed: {detail or proc.returncode}")
                 result = json.loads(output_path.read_text(encoding="utf-8"))
-                if proc.returncode != 0 or not isinstance(result, dict) or result.get("error"):
+                if proc_returncode != 0 or not isinstance(result, dict) or result.get("error"):
                     detail = str(result.get("error") if isinstance(result, dict) else "Invalid bridge response")
                     raise RuntimeError(f"Ego Lite browser request failed: {detail[:500]}")
                 if auth_probe:
@@ -338,6 +422,7 @@ def webchannel_exchange(
     headers: list[str] | None = None,
     body: str | bytes | None = None,
     timeout: int = 30,
+    on_chunk: Any = None,
 ) -> dict[str, Any]:
     """Send a WebChannel forward request while consuming its backchannel in the same Ego Lite Page."""
     return request(
@@ -347,6 +432,7 @@ def webchannel_exchange(
         body=body,
         timeout=timeout,
         backchannel_url=backchannel_url,
+        on_backchannel_chunk=on_chunk,
     )
 
 
