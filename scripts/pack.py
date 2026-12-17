@@ -23,26 +23,7 @@ SRC_DIR = REPO_ROOT / "src"
 BIN_DIR = REPO_ROOT / "bin"
 
 FIXED_ZIP_DT = (2026, 1, 1, 0, 0, 0)
-MODULES = (
-    "__main__.py",
-    "account_pool.py",
-    "agx_cli.py",
-    "agx_fcntl_win.py",
-    "cdp_cookie.py",
-    "chrome_cookie.py",
-    "i18n.py",
-    "i18n_catalog.py",
-    "interactive_support.py",
-    "mcp_http.py",
-    "mcp_relay_agent.py",
-    "mcp_server.py",
-    "model_bridge.py",
-    "svg_render.py",
-    "tui_app.py",
-    "user_config.py",
-    "vertex_gateway.py",
-    "widget_math_render.py",
-)
+MODULES = tuple(sorted(path.name for path in SRC_DIR.glob("*.py")))
 
 BASH_TEMPLATE = """#!/usr/bin/env bash
 # agx — Self-contained single-file Bash executable command

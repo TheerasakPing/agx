@@ -23,6 +23,7 @@ import json
 import os
 import sys
 import threading
+import urllib.parse
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -215,6 +216,8 @@ def _coerce_value(template_val: Any, raw_val: Any, dot_key: str) -> Any:
 
 def _validate_enum_constraints(dot_key: str, val_s: str) -> None:
     low = val_s.lower()
+    if dot_key == "gateway.host" and low not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("gateway.host must be loopback-only (127.0.0.1, localhost, ::1).")
     if dot_key == "auth.browser":
         allowed = ("auto", "chrome", "canary", "chromium", "brave", "edge", "arc", "browseros", "cdp")
         if low not in allowed:
@@ -229,9 +232,21 @@ def _validate_enum_constraints(dot_key: str, val_s: str) -> None:
         if low not in ("http", "webchannel"):
             raise ValueError("`defaults.mode` 仅支持: http, webchannel")
     elif dot_key == "defaults.feature_mode":
-        if low not in ("auto", "remy", "janus", "vesper", "chat", "standard", "none"):
+        if low not in ("auto", "remy", "vesper", "chat", "standard", "none"):
             raise ValueError("`defaults.feature_mode` 仅支持: auto, remy, janus, vesper, chat")
 
+
+def _redact_proxy_value(value: str) -> str:
+    """Mask proxy URL credentials without exposing username or password."""
+    raw = str(value or "")
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme and parsed.netloc and "@" in parsed.netloc:
+            safe_netloc = parsed.netloc.rsplit("@", 1)[-1]
+            return urllib.parse.urlunsplit((parsed.scheme, f"***@{safe_netloc}", parsed.path, parsed.query, parsed.fragment))
+    except ValueError:
+        pass
+    return raw
 
 def load_raw_disk_config() -> dict[str, Any]:
     """仅读取磁盘上的用户显式覆写字典（未设置的键不包含在内）。"""
@@ -325,7 +340,7 @@ def set_config_value(dot_key: str, raw_value: Any) -> tuple[Path, Any]:
         coerced = norm_svg
     elif f"{sec_k}.{item_k}" == "auth.page_path" and coerced in ("agent", "app"):
         coerced = f"/{coerced}"
-    elif f"{sec_k}.{item_k}" in ("auth.browser", "defaults.mode", "defaults.feature_mode"):
+    elif f"{sec_k}.{item_k}" in ("auth.browser", "defaults.mode", "defaults.feature_mode", "gateway.host"):
         coerced = str(coerced).lower()
     with _config_flock():
         disk = load_raw_disk_config()
@@ -335,8 +350,6 @@ def set_config_value(dot_key: str, raw_value: Any) -> tuple[Path, Any]:
             disk[sec_k] = sec_obj
         sec_obj[item_k] = coerced
         p = save_raw_disk_config(disk)
-    if sec_k == "defaults":
-        _clear_stale_state_default_key(item_k)
     return p, coerced
 
 
@@ -352,9 +365,7 @@ def unset_config_value(dot_key: str) -> tuple[Path, bool]:
                 del disk[sec_k]
             removed = True
         p = save_raw_disk_config(disk)
-    if sec_k == "defaults":
-        _clear_stale_state_default_key(item_k)
-    elif f"{sec_k}.{item_k}" == "ui.lang":
+    if f"{sec_k}.{item_k}" == "ui.lang":
         try:
             import i18n as _i18n
 
@@ -530,7 +541,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
         disk_sec = disk.get(sec_k) if isinstance(disk.get(sec_k), dict) else {}
         for item_k, val in sec_dict.items():
             is_custom = item_k in disk_sec
-            val_disp = ga.mask_secret(str(val), False) if (item_k == "proxy" and "@" in str(val) and not getattr(args, "show_secrets", False)) else json.dumps(val, ensure_ascii=False)
+            val_disp = _redact_proxy_value(str(val)) if (item_k == "proxy" and not getattr(args, "show_secrets", False)) else json.dumps(val, ensure_ascii=False)
             tag = pal.ok(_i18n.tr(" (用户自定义)")) if is_custom else pal.meta(_i18n.tr(" (默认)"))
             print(f"  {sec_k}.{item_k:26s} = {pal.model(val_disp) if is_custom else val_disp}{tag}")
         print("")

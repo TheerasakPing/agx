@@ -1412,8 +1412,69 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             attr["transport"] = ch_clean
         self._upstream_attr = attr
 
+    def _allowed_origins(self) -> set[str]:
+        # Browser access is disabled unless the operator explicitly opts in.
+        raw = os.environ.get("AGX_VERTEX_GATEWAY_ALLOWED_ORIGINS", "")
+        return {item.strip().rstrip("/") for item in raw.split(",") if item.strip()}
+
+    def _validate_request_security(self, *, require_allowed_origin: bool = False) -> None:
+        raw_host = (self.headers.get("Host") or "").strip()
+        if not raw_host:
+            raise VertexApiError(400, "INVALID_ARGUMENT", "Missing Host header.")
+        try:
+            parsed_host = urllib.parse.urlsplit("//" + raw_host)
+            host_name = (parsed_host.hostname or "").lower()
+            host_port = parsed_host.port
+        except ValueError as exc:
+            raise VertexApiError(400, "INVALID_ARGUMENT", "Malformed Host header.") from exc
+
+        if parsed_host.username or parsed_host.password or parsed_host.path or parsed_host.query or parsed_host.fragment:
+            raise VertexApiError(400, "INVALID_ARGUMENT", "Malformed Host header.")
+
+        expected_port = int(self.server.server_port)
+        allowed_hosts = {"127.0.0.1", "localhost", "::1"}
+        bind_host = str(self.server.server_address[0]).strip().lower()
+        if bind_host not in {"0.0.0.0", "::", ""}:
+            allowed_hosts.add(bind_host)
+        configured_hosts = os.environ.get("AGX_VERTEX_GATEWAY_ALLOWED_HOSTS", "")
+        allowed_hosts.update(item.strip().lower() for item in configured_hosts.split(",") if item.strip())
+
+        # Additional public-facing host/port pairs must be explicitly configured.
+        # This supports a Tailscale Serve HTTPS frontend while the AGX listener
+        # itself remains bound to loopback; it does not trust forwarded headers.
+        runtime_cfg = self.server.runtime_store.get_config()
+        trusted_hosts = runtime_cfg.get("allowed_hosts", [])
+        if isinstance(trusted_hosts, list):
+            allowed_hosts.update(
+                str(item).strip().lower()
+                for item in trusted_hosts
+                if str(item).strip()
+            )
+        allowed_ports = {expected_port}
+        trusted_ports = runtime_cfg.get("allowed_host_ports", [])
+        if isinstance(trusted_ports, list):
+            for item in trusted_ports:
+                try:
+                    port_value = int(item)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= port_value <= 65535:
+                    allowed_ports.add(port_value)
+        if host_name not in allowed_hosts or host_port not in allowed_ports:
+            raise VertexApiError(403, "PERMISSION_DENIED", "Host header is not allowed for this gateway.")
+
+        origin = (self.headers.get("Origin") or "").strip()
+        allowed_origins = self._allowed_origins()
+        if origin and origin.rstrip("/") not in allowed_origins:
+            raise VertexApiError(403, "PERMISSION_DENIED", "Browser Origin is not allowed by this gateway.")
+        if require_allowed_origin and (not origin or origin.rstrip("/") not in allowed_origins):
+            raise VertexApiError(403, "PERMISSION_DENIED", "CORS preflight requires an explicitly allowed Origin.")
+
     def _add_cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and origin.rstrip("/") in self._allowed_origins():
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
@@ -1427,13 +1488,13 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             "X-Agx-Actual-Model, X-Agx-Resolved-Category, X-Agx-Transport",
         )
         attr: dict[str, str] = getattr(self, "_upstream_attr", None) or {}
-        if attr.get("actual_model"):
-            self.send_header("X-Agx-Actual-Model", attr["actual_model"])
-        if attr.get("resolved_category"):
-            self.send_header("X-Agx-Resolved-Category", attr["resolved_category"])
-        if attr.get("transport"):
-            self.send_header("X-Agx-Transport", attr["transport"])
-
+        for key, header in (
+            ("actual_model", "X-Agx-Actual-Model"),
+            ("resolved_category", "X-Agx-Resolved-Category"),
+            ("transport", "X-Agx-Transport"),
+        ):
+            if attr.get(key):
+                self.send_header(header, self._sanitize_header_val(attr[key]))
     def _is_pool_routing_enabled(self) -> bool:
         return bool(
             ap.has_pool_accounts()
@@ -1512,11 +1573,25 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             hdr_key = (self.headers.get(hdr_name) or "").strip()
             if hdr_key and hdr_key not in cands:
                 cands.append(hdr_key)
-        q_keys = query_params.get("key")
-        if q_keys and q_keys[0].strip() and q_keys[0].strip() not in cands:
-            cands.append(q_keys[0].strip())
+        if os.environ.get("AGX_VERTEX_GATEWAY_ALLOW_QUERY_API_KEY", "").strip().lower() in {"1", "true", "yes", "on"}:
+            q_keys = query_params.get("key")
+            if q_keys and q_keys[0].strip() and q_keys[0].strip() not in cands:
+                cands.append(q_keys[0].strip())
         return cands
 
+    def _extract_client_api_key(self, query_params: dict[str, list[str]]) -> str:
+        # Anthropic-compatible clients use x-api-key; OpenAI clients use Bearer.
+        hdr_key = (self.headers.get("x-goog-api-key") or self.headers.get("x-api-key") or "").strip()
+        if hdr_key:
+            return hdr_key
+        if os.environ.get("AGX_VERTEX_GATEWAY_ALLOW_QUERY_API_KEY", "").strip().lower() in {"1", "true", "yes", "on"}:
+            q_keys = query_params.get("key")
+            if q_keys and q_keys[0].strip():
+                return q_keys[0].strip()
+        auth_hdr = (self.headers.get("Authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            return auth_hdr[7:].strip()
+        return ""
     def _check_auth(self, query_params: dict[str, list[str]], cfg: dict[str, Any]) -> None:
         cands = self._extract_client_api_keys(query_params)
         if not any(verify_api_key(c, cfg) for c in cands):
@@ -1578,6 +1653,11 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         self._upstream_attr = {}
+        try:
+            self._validate_request_security(require_allowed_origin=False)
+        except VertexApiError as err:
+            self._send_error_obj(err)
+            return
         self.send_response(204)
         self._add_cors_headers()
         self.send_header("Content-Length", "0")

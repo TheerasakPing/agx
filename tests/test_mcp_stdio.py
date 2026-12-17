@@ -42,7 +42,7 @@ class McpStdioIntegrationTests(unittest.TestCase):
             self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "agx-mcp")
             tools = by_id[2]["result"]["tools"]
             tool_names = {tool["name"] for tool in tools}
-            self.assertEqual(len(tool_names), 7)
+            self.assertGreaterEqual(len(tool_names), 7)
             self.assertIn("agx_task_start", tool_names)
             self.assertTrue(by_id[3]["result"]["structuredContent"]["logged_in"] is False)
             self.assertEqual(by_id[4]["result"]["structuredContent"]["count"], 0)

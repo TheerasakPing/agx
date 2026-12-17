@@ -2268,6 +2268,7 @@ def _handle_jsonrpc_message(
                 "error": {"code": -32601, "message": i18n.tr(f"未知工具: {tool_name}")},
             }
         try:
+            tool_args = _prepare_stdio_approval_args(tool_name, tool_args, transport=transport)
             result_obj = handler(tool_args)
             image_blocks: list[dict[str, str]] = []
             if isinstance(result_obj, dict):
