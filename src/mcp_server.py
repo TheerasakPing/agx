@@ -700,6 +700,8 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
             cur["worker_pid"] = 0
             cur["worker_create_time"] = 0
             cur["model_actual"] = str(summary.get("modelAttributionName") or (result.get("meta") or {}).get("model_display") or "")
+            cur["thinking_level_actual"] = str(summary.get("thinkingLevel") or (result.get("meta") or {}).get("thinking_enum") or "")
+            cur["feature_mode_actual"] = str((result.get("meta") or {}).get("feature_key") or "")
             cur["elapsed"] = round(float(result.get("elapsed") or 0.0), 2)
             cur["telemetry"] = result.get("telemetry") or summary.get("telemetry") or {}
             cur["text"] = raw_ans
@@ -788,6 +790,8 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
         "parent_request_id": task.get("parent_request_id") or "",
         "parent_response_id": task.get("parent_response_id") or "",
         "model": task.get("model_actual") or (task.get("pending_request") or {}).get("model") or "",
+        "thinking_level": task.get("thinking_level_actual") or "",
+        "feature_mode": task.get("feature_mode_actual") or (task.get("pending_request") or {}).get("feature_mode") or "",
         "elapsed": task.get("elapsed", 0.0),
         "telemetry": task.get("telemetry") or {},
         "round_count": len(task.get("rounds") or []),
@@ -1206,7 +1210,17 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
         task["live_text_preview"] = ""
         task["errors"] = []
         st_rep, _ = _load_auth_or_auto_refresh()
-        rep_fm = _validate_mcp_feature_arg(args.get("feature_mode") or prev_req.get("feature_mode"), st_rep)
+        raw_rep_fm = args.get("feature_mode")
+        if raw_rep_fm:
+            rep_fm = _validate_mcp_feature_arg(raw_rep_fm, st_rep)
+        else:
+            prev_fm = prev_req.get("feature_mode")
+            if prev_fm in (None, "", "auto") and (
+                cur_status in ("needs_approval", "needs_input") or str(task.get("feature_mode_actual") or "") == "remy"
+            ):
+                rep_fm = "remy"
+            else:
+                rep_fm = _validate_mcp_feature_arg(prev_fm, st_rep)
         task["pending_request"] = {
             "prompt": reply_text,
             "conversation_target": str(task.get("conversation_id") or ""),
@@ -1340,9 +1354,9 @@ def _validate_mcp_feature_arg(raw_val: Any, state: dict[str, Any]) -> str | None
     s = str(raw_val or "").strip().lower()
     if not s:
         return None
-    if s == "auto":
-        return ga._normalize_feature_mode_key("auto", state)
-    norm = ga._normalize_feature_mode_key(s, state)
+    norm = ga.normalize_feature_mode_setting(s)
+    if norm == "auto":
+        return "auto"
     if norm not in ga.FEATURE_MODE_MAP:
         raise ValueError(i18n.tr(f"`feature_mode` 仅支持: auto, {', '.join(ga.FEATURE_MODE_MAP.keys())}。"))
     return norm
@@ -1381,7 +1395,8 @@ def _tool_mcp_model(args: dict[str, Any]) -> dict[str, Any]:
                 touched_keys.add("effort")
             if f_val:
                 saved["feature_mode"] = f_val
-                touched_keys.add("feature_mode")
+                saved["feature_mode_explicit"] = f_val != "auto"
+                touched_keys.update(("feature_mode", "feature_mode_explicit"))
             st_mut["defaults"] = saved
             ga.save_state(st_mut)
             ga.save_env_file(st_mut)
@@ -1449,7 +1464,8 @@ def _tool_mcp_model(args: dict[str, Any]) -> dict[str, Any]:
 
     eff_model = str(rel.get("model") or defaults.get("model") or "auto")
     eff_effort = str(rel.get("effort") or defaults.get("effort") or "high")
-    eff_feature = str(rel.get("feature_mode") or defaults.get("feature_mode") or "remy")
+    raw_feature = str(rel.get("feature_mode") or defaults.get("feature_mode") or "auto")
+    eff_feature = ga.resolve_effective_feature_mode(raw_feature, state, model=eff_model)
     try:
         cat_e, _, mid_e = ga.resolve_model_spec(eff_model, "", state)
         eff_display = ga.format_model_display(cat_e, mid_e, state)
@@ -1464,6 +1480,7 @@ def _tool_mcp_model(args: dict[str, Any]) -> dict[str, Any]:
         "active_model_display": eff_display,
         "active_effort": eff_effort,
         "active_feature_mode": eff_feature,
+        "configured_feature_mode": raw_feature,
         "conversation_id": rel.get("conversation_id") or "",
         "subagent_id": rel.get("subagent_id") or "",
         "turn_count": int(rel.get("turn_count") or 0),
@@ -1565,7 +1582,8 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
         defaults = ga.get_effective_defaults(state)
         eff_model = m_override or str(rel.get("model") or defaults.get("model") or "auto")
         eff_effort = e_override or str(rel.get("effort") or defaults.get("effort") or "high")
-        eff_feature = f_override or str(rel.get("feature_mode") or defaults.get("feature_mode") or "remy")
+        raw_feature = f_override or str(rel.get("feature_mode") or defaults.get("feature_mode") or "auto")
+        eff_feature = ga.resolve_effective_feature_mode(raw_feature, state, model=eff_model)
         if not rel.get("model"):
             rel["model"] = eff_model
         if not rel.get("effort"):
@@ -1620,7 +1638,7 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
                 "model": eff_model,
                 "effort": eff_effort,
                 "transport": None,
-                "feature_mode": eff_feature,
+                "feature_mode": raw_feature,
                 "timeout": timeout_s,
             },
             "rounds": [],
@@ -1648,6 +1666,7 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
     view["selected_model"] = eff_model
     view["selected_effort"] = eff_effort
     view["selected_feature_mode"] = eff_feature
+    view["configured_feature_mode"] = raw_feature
     return view
 
 
@@ -1736,7 +1755,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "conversation": {"type": "string", "description": "可选：续聊目标（c_xxx、网页 URL 或分享短链）"},
                 "model": {"type": "string", "description": "可选：模型代号（carbon / neon / hydrogen / auto），默认沿用 agx 全局配置"},
                 "effort": {"type": "string", "description": "可选：思考强度（auto / low / medium / high / max）"},
-                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "可选：Agent 子模式（auto 自动检测 / remy 标准沙盒 / janus 设备操控 / vesper / chat 普通网页对话）"},
+                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "可选：Agent 子模式（auto 按模型自动匹配：4 Carbon/Ultra 走 remy 云端 Agent，4 Neon/Hydrogen 走 chat 以启用 EXTENDED 高阶思考并支持空断流自动回退 remy；如需在非 Ultra 模型强制启用云端沙盒可显式传 remy）"},
                 "transport": {"type": "string", "enum": ["http", "webchannel"], "description": "可选：传输通道"},
                 "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "后台任务流式空闲超时秒数（默认 600，持续收到思考或正文期间自动续期）"},
                 "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "可选：启动后短暂等待秒数（0 表示立即异步返回，>0 可让短任务一次拿结果）"},
