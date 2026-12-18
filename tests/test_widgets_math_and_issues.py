@@ -21,6 +21,7 @@ if str(SRC) not in sys.path:
 import agx_cli as ga  # noqa: E402
 import interactive_support as isup  # noqa: E402
 import mcp_http  # noqa: E402
+import mcp_server as ms  # noqa: E402
 import model_bridge as mb  # noqa: E402
 import svg_render as sr  # noqa: E402
 import vertex_gateway as vg  # noqa: E402
@@ -554,8 +555,8 @@ class TestGitHubPrsAndIssuesFixes(unittest.TestCase):
             self.assertEqual(resp_s.status, 200)
             self.assertEqual(hdrs_s.get("x-agx-actual-model"), "4 Neon High")
             self.assertEqual(hdrs_s.get("x-agx-resolved-category"), "MODE_CATEGORY_PRO")
-            # First attempt used auto-selected 'chat', second fell back to None ('remy')!
-            self.assertEqual(seen_feature_modes[:2], ["chat", None])
+            # First attempt used auto-selected 'chat', second explicitly fell back to 'remy'!
+            self.assertEqual(seen_feature_modes[:2], ["chat", "remy"])
             tcalls = resp_data["choices"][0]["message"]["tool_calls"]
             self.assertEqual(tcalls[0]["function"]["name"], "read_file")
             # Issue #13 headers & log attribution verified on the same live HTTP response!
@@ -592,6 +593,7 @@ class TestGitHubPrsAndIssuesFixes(unittest.TestCase):
                         "responseId": "rc_cjk",
                         "modelAttributionName": "4 Carbon 深度思考 · 高",
                         "resolvedModeCategory": "MODE_CATEGORY_PRO",
+                        "thinkingLevel": "THINKING_LEVEL_EXTENDED",
                     },
                 }
 
@@ -609,9 +611,182 @@ class TestGitHubPrsAndIssuesFixes(unittest.TestCase):
                 conn_c.close()
                 self.assertEqual(c_resp.status, 200)
                 self.assertIn("4 Carbon", c_hdrs.get("x-agx-actual-model", ""))
+                self.assertEqual(c_hdrs.get("x-agx-thinking-level"), "THINKING_LEVEL_EXTENDED")
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class TestIssue19FeatureModeAutoRouting(unittest.TestCase):
+    def test_auto_feature_mode_resolves_chat_for_non_ultra_and_remy_for_ultra(self) -> None:
+        import argparse
+
+        ultra_state = {
+            "logged_in": True,
+            "agent_supported": True,
+            "available_models": [
+                {"id": "95a4c0abcba24364", "title": "4 Carbon", "mode_category": "MODE_CATEGORY_ULTRA"},
+                {"id": "e6fa609c3fa255c0", "title": "4 Neon", "mode_category": "MODE_CATEGORY_PRO"},
+                {"id": "56fdd199312815e2", "title": "4 Hydrogen", "mode_category": "MODE_CATEGORY_FAST"},
+            ],
+        }
+        consumer_state = {
+            "logged_in": True,
+            "agent_supported": True,
+            "available_models": [
+                {"id": "e6fa609c3fa255c0", "title": "4 Neon", "mode_category": "MODE_CATEGORY_PRO"},
+                {"id": "56fdd199312815e2", "title": "4 Hydrogen", "mode_category": "MODE_CATEGORY_FAST"},
+            ],
+        }
+        with mock.patch("user_config.load_raw_disk_config", return_value={}):
+            defs_u = ga.get_effective_defaults(ultra_state)
+            self.assertEqual(defs_u["feature_mode"], "auto")
+
+            # Legacy `/save` state with unflagged `feature_mode: "remy"` migrates cleanly to `"auto"`,
+            # while explicit `feature_mode_explicit: True` preserves `"remy"`.
+            legacy_saved_state = {**ultra_state, "defaults": {"model": "carbon", "effort": "high", "feature_mode": "remy"}}
+            self.assertEqual(ga.get_effective_defaults(legacy_saved_state)["feature_mode"], "auto")
+            explicit_saved_state = {
+                **ultra_state,
+                "defaults": {"model": "carbon", "effort": "high", "feature_mode": "remy", "feature_mode_explicit": True},
+            }
+            self.assertEqual(ga.get_effective_defaults(explicit_saved_state)["feature_mode"], "remy")
+
+            # 1. Neon + high + feature_mode=auto -> chat (`STANDARD_WEB_CHAT`, no `FEATURE_MODE_REMY`)
+            ns_neon = argparse.Namespace(
+                model="neon", mode_id=None, effort="high", feature_mode="auto",
+                routing_variant_id=None, dm=False, cont=False,
+                conversation_id=None, parent_request_id=None, parent_response_id=None,
+            )
+            req_n, _, meta_n = ga.build_graphql_payloads("ping", "t-1", ns_neon, ultra_state)
+            self.assertEqual(meta_n["feature_input"], "auto")
+            self.assertEqual(meta_n["feature_key"], "chat")
+            self.assertEqual(meta_n["feature_enum"], "STANDARD_WEB_CHAT")
+            self.assertFalse(req_n["isAgentChat"])
+            self.assertNotIn("userSelectedFeatureMode", req_n)
+            self.assertEqual(req_n["requestedThinkingLevel"], "THINKING_LEVEL_EXTENDED")
+
+            # 2. Carbon + high + feature_mode=auto -> remy (`FEATURE_MODE_REMY`)
+            ns_carbon = argparse.Namespace(
+                model="carbon", mode_id=None, effort="high", feature_mode="auto",
+                routing_variant_id=None, dm=False, cont=False,
+                conversation_id=None, parent_request_id=None, parent_response_id=None,
+            )
+            req_c, _, meta_c = ga.build_graphql_payloads("ping", "t-2", ns_carbon, ultra_state)
+            self.assertEqual(meta_c["feature_key"], "remy")
+            self.assertEqual(meta_c["feature_enum"], "FEATURE_MODE_REMY")
+            self.assertTrue(req_c["isAgentChat"])
+            self.assertEqual(req_c["userSelectedFeatureMode"], "FEATURE_MODE_REMY")
+
+            # 3. Consumer account (no Ultra) with `model=auto` -> chat (not pinned to remy)
+            ns_auto_cons = argparse.Namespace(
+                model="auto", mode_id=None, effort="high", feature_mode=None,
+                routing_variant_id=None, dm=False, cont=False,
+                conversation_id=None, parent_request_id=None, parent_response_id=None,
+            )
+            req_ac, _, meta_ac = ga.build_graphql_payloads("ping", "t-3", ns_auto_cons, consumer_state)
+            self.assertEqual(meta_ac["feature_key"], "chat")
+            self.assertFalse(req_ac["isAgentChat"])
+
+            # 4. Explicit `feature_mode="remy"` on Neon is still honored verbatim for sandbox users
+            ns_explicit = argparse.Namespace(
+                model="neon", mode_id=None, effort="high", feature_mode="remy",
+                routing_variant_id=None, dm=False, cont=False,
+                conversation_id=None, parent_request_id=None, parent_response_id=None,
+            )
+            req_ex, _, meta_ex = ga.build_graphql_payloads("ping", "t-4", ns_explicit, consumer_state)
+            self.assertEqual(meta_ex["feature_key"], "remy")
+            self.assertEqual(req_ex["userSelectedFeatureMode"], "FEATURE_MODE_REMY")
+
+    def test_mcp_relay_hot_switches_auto_feature_mode_and_stream_falls_back_to_remy(self) -> None:
+        state = {
+            "logged_in": True,
+            "agent_supported": True,
+            "graphql_xsrf": "xsrf_tok",
+            "available_models": [
+                {"id": "95a4c0abcba24364", "title": "4 Carbon", "mode_category": "MODE_CATEGORY_ULTRA"},
+                {"id": "e6fa609c3fa255c0", "title": "4 Neon", "mode_category": "MODE_CATEGORY_PRO"},
+                {"id": "56fdd199312815e2", "title": "4 Hydrogen", "mode_category": "MODE_CATEGORY_FAST"},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            rel_dir = Path(td) / "mcp_relays"
+            tsk_dir = Path(td) / "mcp_tasks"
+            rel_dir.mkdir(parents=True)
+            tsk_dir.mkdir(parents=True)
+            with (
+                mock.patch("user_config.load_raw_disk_config", return_value={}),
+                mock.patch.object(ms, "_load_auth_or_auto_refresh", return_value=(dict(state), "SID=1")),
+                mock.patch.object(ms, "_relays_dir", return_value=rel_dir),
+                mock.patch.object(ms, "_tasks_dir", return_value=tsk_dir),
+                mock.patch.object(ms, "_spawn_detached_worker", return_value=99999),
+            ):
+                # Selecting `neon` in `agx_mcp_model` resolves `active_feature_mode == "chat"` while keeping `configured_feature_mode == "auto"`
+                res_n = ms._tool_mcp_model({"session_key": "sess_issue19", "model": "neon", "effort": "high", "relay_enabled": True})
+                self.assertEqual(res_n["configured_feature_mode"], "auto")
+                self.assertEqual(res_n["active_feature_mode"], "chat")
+
+                # `agx_relay_chat` dispatches with `pending_request.feature_mode == "auto"` and reports `selected_feature_mode == "chat"`
+                chat_n = ms._tool_relay_chat({"session_key": "sess_issue19", "prompt": "Hello Neon", "wait_seconds": 0})
+                self.assertEqual(chat_n["configured_feature_mode"], "auto")
+                self.assertEqual(chat_n["selected_feature_mode"], "chat")
+                saved_task = json.loads((tsk_dir / f"{chat_n['task_id']}.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved_task["pending_request"]["feature_mode"], "auto")
+
+                # Hot-switching the SAME session to `carbon` automatically resolves `active_feature_mode == "remy"`!
+                res_c = ms._tool_mcp_model({"session_key": "sess_issue19", "model": "carbon"})
+                self.assertEqual(res_c["configured_feature_mode"], "auto")
+                self.assertEqual(res_c["active_feature_mode"], "remy")
+
+        # Verify `stream_gemini_turn` automatically falls back from `auto -> chat` to `remy` on zero-text empty cutoff!
+        seen_bodies: list[str] = []
+
+        def _fake_http_raw(*, url: str, headers: list[str], body: str, **kwargs: object) -> tuple:
+            seen_bodies.append(body)
+            if len(seen_bodies) == 1:
+                # 1st attempt (`chat`): empty ROUTED cutoff without errors
+                item_stall = {"data": {"generate": {"phase": "ROUTED", "turn": {"conversationId": "c_1"}}}}
+                return ("200", "", [item_stall], False, "", False)
+            # 2nd attempt (`remy` fallback): succeeds with COMPLETED answer
+            item_ok = {
+                "data": {
+                    "generate": {
+                        "phase": "COMPLETED",
+                        "turn": {
+                            "conversationId": "c_1",
+                            "response": {
+                                "finalResponse": True,
+                                "thinkingLevel": "THINKING_LEVEL_EXTENDED",
+                                "modelResponses": [{"responseId": "rc_1", "markdownResponse": "Recovered via remy"}],
+                            },
+                        },
+                    }
+                }
+            }
+            return ("200", "", [item_ok], False, "", False)
+
+        events: list[tuple[str, object]] = []
+        with (
+            mock.patch("user_config.load_raw_disk_config", return_value={}),
+            mock.patch.object(ga, "_stream_http_raw_callback", side_effect=_fake_http_raw),
+        ):
+            res_turn = ga.stream_gemini_turn(
+                "ping",
+                dict(state),
+                "SID=1",  # no SAPISID -> uses http branch cleanly in unit test
+                model="neon",
+                effort="high",
+                feature_mode=None,
+                persist_conversation=False,
+                on_event=lambda k, v: events.append((k, v)),
+            )
+        self.assertTrue(res_turn["ok"])
+        self.assertEqual(res_turn["summary"]["text"], "Recovered via remy")
+        self.assertEqual(res_turn["summary"]["thinkingLevel"], "THINKING_LEVEL_EXTENDED")
+        self.assertEqual(len(seen_bodies), 2)
+        self.assertNotIn("FEATURE_MODE_REMY", seen_bodies[0])
+        self.assertIn("FEATURE_MODE_REMY", seen_bodies[1])
+        self.assertTrue(any(k == "feature_mode_fallback" for k, _ in events))
 
 
 if __name__ == "__main__":

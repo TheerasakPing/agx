@@ -2630,14 +2630,87 @@ def pick_best_account_model(state: dict[str, Any] | None = None) -> tuple[str, s
     return "auto", "high"
 
 
-def _normalize_feature_mode_key(raw_feature: str | None, state: dict[str, Any] | None = None) -> str:
+def normalize_feature_mode_setting(raw_feature: str | None) -> str:
+    """规范化配置层或命令行传入的 `feature_mode` 设定值，保留 `'auto'` 以便在实际请求确定模型时再延迟求值。"""
     val = str(raw_feature or "").strip().lower()
+    if not val or val == "auto":
+        return "auto"
     if val in ("standard", "none", "app", "web"):
         return "chat"
-    if not val or val == "auto":
-        st = state if isinstance(state, dict) else {}
-        return "remy" if bool(st.get("agent_supported", True)) else "chat"
     return val
+
+
+def resolve_effective_feature_mode(
+    raw_feature: str | None,
+    state: dict[str, Any] | None = None,
+    *,
+    mode_cat_enum: str = "",
+    model: str = "",
+    mode_id: str = "",
+    dm: bool = False,
+) -> str:
+    """按实际请求模型与账号能力解析最终生效的 `feature_mode`（Issue #8 / #19）：
+    - 显式指定 `'remy'` / `'janus'` / `'vesper'` / `'chat'` 时原样遵循；
+    - `'auto'` 时：`MODE_CATEGORY_ULTRA`（4 Carbon）或 `--dm` 走 `'remy'`；非 Ultra 模型（4 Neon / 4 Hydrogen 等）
+      走 `'chat'`，确保 `effort=high`/`medium`（`THINKING_LEVEL_EXTENDED`/`MEDIUM`）在服务端真实生效而不被锁回 `STANDARD`。
+    """
+    setting = normalize_feature_mode_setting(raw_feature)
+    st = state if isinstance(state, dict) else {}
+    if setting != "auto":
+        if setting in FEATURE_MODE_MAP:
+            return setting
+        return "remy" if bool(st.get("agent_supported", True)) else "chat"
+    if not bool(st.get("agent_supported", True)):
+        return "chat"
+    if dm:
+        return "remy"
+
+    cat = str(mode_cat_enum or "").strip()
+    if not cat and (model or mode_id):
+        m_probe = str(model or "").strip()
+        if m_probe.lower() in ("auto-best", "best"):
+            m_probe = pick_best_account_model(st)[0]
+        try:
+            cat, _, _ = resolve_model_spec(m_probe or None, mode_id or None, st)
+        except Exception:  # noqa: BLE001
+            cat = ""
+
+    if cat == "MODE_CATEGORY_ULTRA":
+        return "remy"
+    if cat and cat not in ("MODE_CATEGORY_AUTO", "MODE_CATEGORY_UNSPECIFIED"):
+        return "chat"
+
+    avail = st.get("available_models")
+    if isinstance(avail, list) and avail:
+        has_ultra = any(
+            isinstance(r, dict) and str(r.get("mode_category") or "").strip() == "MODE_CATEGORY_ULTRA"
+            for r in avail
+        )
+        return "remy" if has_ultra else "chat"
+
+    m_low = str(model or "").strip().lower()
+    if any(k in m_low for k in ("neon", "hydrogen", "pro", "fast", "flash", "thinking")):
+        return "chat"
+    return "remy"
+
+
+def _normalize_feature_mode_key(
+    raw_feature: str | None,
+    state: dict[str, Any] | None = None,
+    *,
+    mode_cat_enum: str = "",
+    model: str = "",
+    mode_id: str = "",
+    dm: bool = False,
+) -> str:
+    return resolve_effective_feature_mode(
+        raw_feature,
+        state,
+        mode_cat_enum=mode_cat_enum,
+        model=model,
+        mode_id=mode_id,
+        dm=dm,
+    )
 
 
 def get_effective_defaults(state: dict[str, Any]) -> dict[str, str]:
@@ -2648,6 +2721,9 @@ def get_effective_defaults(state: dict[str, Any]) -> dict[str, str]:
     if isinstance(saved, dict):
         for key in BUILTIN_DEFAULTS:
             if key in saved and isinstance(saved[key], str):
+                if key == "feature_mode" and saved[key].strip().lower() == "remy" and not bool(saved.get("feature_mode_explicit")):
+                    # 平滑迁移历史版本 `/save` 将过早拍扁的 `'remy'` 顺手固化进 `session_state.json` 的遗留值
+                    continue
                 if key in ("mode_id", "routing_variant_id") or saved[key] != "":
                     merged[key] = saved[key]
 
@@ -2680,9 +2756,8 @@ def get_effective_defaults(state: dict[str, Any]) -> dict[str, str]:
         merged["model"] = best_m
     if merged["effort"].strip().lower() in ("", "auto-best", "best"):
         merged["effort"] = best_e
-    merged["feature_mode"] = _normalize_feature_mode_key(merged["feature_mode"], state)
-    if merged["feature_mode"] not in FEATURE_MODE_MAP:
-        merged["feature_mode"] = "remy" if bool(state.get("agent_supported", True)) else "chat"
+    norm_fm_setting = normalize_feature_mode_setting(merged["feature_mode"])
+    merged["feature_mode"] = norm_fm_setting if (norm_fm_setting == "auto" or norm_fm_setting in FEATURE_MODE_MAP) else "auto"
     return merged
 
 
@@ -3607,7 +3682,14 @@ def build_graphql_payloads(
         else effort_arg
     )
     thinking_enum, thinking_num = resolve_effort_spec(eff_effort_arg)
-    norm_feature_key = _normalize_feature_mode_key(feature_key, state)
+    norm_feature_key = resolve_effective_feature_mode(
+        feature_key,
+        state,
+        mode_cat_enum=mode_cat_enum,
+        model=str(model_arg or ""),
+        mode_id=str(mode_id or ""),
+        dm=bool(getattr(args, "dm", False)),
+    )
     if norm_feature_key not in FEATURE_MODE_MAP:
         norm_feature_key = "remy" if bool(state.get("agent_supported", True)) else "chat"
     feature_enum = FEATURE_MODE_MAP[norm_feature_key]
@@ -3652,6 +3734,8 @@ def build_graphql_payloads(
         "thinking_enum": thinking_enum,
         "thinking_num": thinking_num,
         "routing_variant_id": routing_variant_id,
+        "feature_input": normalize_feature_mode_setting(feature_key),
+        "feature_key": norm_feature_key,
         "feature_enum": feature_enum or "STANDARD_WEB_CHAT",
     }
     return req_obj, variables, meta
@@ -3986,6 +4070,7 @@ def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
         "responseId": "",
         "modelAttributionName": "",
         "resolvedModeCategory": "",
+        "thinkingLevel": "",
         "text": "",
         "thoughts": [],
         "thought_headers": [],
@@ -4067,6 +4152,8 @@ def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
             snap["modelAttributionName"] = resp[key].strip()
     if isinstance(resp.get("resolvedModeCategory"), str) and resp["resolvedModeCategory"].strip():
         snap["resolvedModeCategory"] = resp["resolvedModeCategory"].strip()
+    if isinstance(resp.get("thinkingLevel"), str) and resp["thinkingLevel"].strip():
+        snap["thinkingLevel"] = resp["thinkingLevel"].strip()
 
     chosen = _pick_selected_model_response(resp)
     if chosen is not None:
@@ -4076,6 +4163,8 @@ def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
             snap["modelAttributionName"] = chosen["modelAttributionName"].strip()
         if isinstance(chosen.get("resolvedModeCategory"), str) and chosen["resolvedModeCategory"].strip():
             snap["resolvedModeCategory"] = chosen["resolvedModeCategory"].strip()
+        if isinstance(chosen.get("thinkingLevel"), str) and chosen["thinkingLevel"].strip():
+            snap["thinkingLevel"] = chosen["thinkingLevel"].strip()
 
         md_resp = chosen.get("markdownResponse")
         if isinstance(md_resp, str) and md_resp.strip():
@@ -4415,6 +4504,7 @@ def summarize_graphql_items(
     resp_id = ""
     model_attr_name = ""
     resolved_mode_cat = ""
+    thinking_level_resp = ""
     latest_text = ""
     thoughts: list[str] = []
     thought_headers: list[str] = []
@@ -4441,6 +4531,8 @@ def summarize_graphql_items(
             model_attr_name = snap["modelAttributionName"]
         if snap["resolvedModeCategory"]:
             resolved_mode_cat = snap["resolvedModeCategory"]
+        if snap.get("thinkingLevel"):
+            thinking_level_resp = snap["thinkingLevel"]
         if snap["text"]:
             if len(snap["text"]) >= len(latest_text) or snap["phase"] in TERMINAL_PHASES:
                 latest_text = snap["text"]
@@ -4483,6 +4575,7 @@ def summarize_graphql_items(
         "responseId": resp_id,
         "modelAttributionName": model_attr_name,
         "resolvedModeCategory": resolved_mode_cat,
+        "thinkingLevel": thinking_level_resp,
         "text": latest_text,
         "texts": [latest_text] if latest_text else [],
         "thoughts": thoughts,
@@ -6360,6 +6453,7 @@ def stream_gemini_turn(
     on_event: Callable[[str, Any], None] | None = None,
     cancel_event: threading.Event | None = None,
     _chrome_retried: bool = False,
+    _remy_fallback_retried: bool = False,
 ) -> dict[str, Any]:
     """统一、无 stdout 副作用、支持取消与并发的 BG3 流式核心引擎（供 TUI 与 Vertex AI 网关共用）。"""
     turn_t0 = time.monotonic()
@@ -6391,6 +6485,12 @@ def stream_gemini_turn(
     req_obj, variables, meta = build_graphql_payloads(prompt, turn_id, turn_args, local_state, attachments=attachments)
     if on_event is not None:
         on_event("meta", meta)
+    allow_auto_remy_fallback = bool(
+        not _remy_fallback_retried
+        and meta.get("feature_input") == "auto"
+        and meta.get("feature_key") == "chat"
+        and local_state.get("agent_supported", True)
+    )
 
     bl = str(local_state.get("bl") or _get_effective_default_bl())
     rpc_prefix = normalize_rpc_prefix(str(local_state.get("rpc_prefix", DEFAULT_RPC_PREFIX)))
@@ -6548,9 +6648,48 @@ def stream_gemini_turn(
                         on_event=on_event,
                         cancel_event=cancel_event,
                         _chrome_retried=True,
+                        _remy_fallback_retried=_remy_fallback_retried,
                     )
             except Exception:  # noqa: BLE001
                 pass
+
+        if (
+            failed
+            and allow_auto_remy_fallback
+            and http_status == "200"
+            and not timed_out
+            and not cancelled
+            and not (summary.get("text") or "").strip()
+            and not summary.get("interactive_prompts")
+            and not summary.get("errors")
+        ):
+            if on_event is not None:
+                on_event("feature_mode_fallback", {"from": "chat", "to": "remy"})
+            return stream_gemini_turn(
+                prompt,
+                state,
+                cookie_str,
+                model=model,
+                mode_id=mode_id,
+                effort=effort,
+                transport=transport,
+                feature_mode="remy",
+                routing_variant_id=routing_variant_id,
+                conversation_id=conversation_id,
+                parent_request_id=parent_request_id,
+                parent_response_id=parent_response_id,
+                dm=dm,
+                timeout=timeout,
+                stall_timeout=stall_timeout,
+                allow_unauth=allow_unauth,
+                persist_conversation=persist_conversation,
+                attachments=attachments,
+                on_frame=on_frame,
+                on_event=on_event,
+                cancel_event=cancel_event,
+                _chrome_retried=_chrome_retried,
+                _remy_fallback_retried=True,
+            )
 
         return {
             "ok": not failed,
@@ -6702,6 +6841,7 @@ def stream_gemini_turn(
                     on_event=on_event,
                     cancel_event=cancel_event,
                     _chrome_retried=True,
+                    _remy_fallback_retried=_remy_fallback_retried,
                 )
         except Exception:  # noqa: BLE001
             return None
@@ -7078,6 +7218,42 @@ def stream_gemini_turn(
         retried_res = _retry_wc_after_auth_refresh()
         if retried_res is not None:
             return retried_res
+    if (
+        failed
+        and allow_auto_remy_fallback
+        and not timed_out
+        and not cancelled
+        and not (summary.get("text") or "").strip()
+        and not summary.get("interactive_prompts")
+        and not summary.get("errors")
+    ):
+        if on_event is not None:
+            on_event("feature_mode_fallback", {"from": "chat", "to": "remy"})
+        return stream_gemini_turn(
+            prompt,
+            state,
+            cookie_str,
+            model=model,
+            mode_id=mode_id,
+            effort=effort,
+            transport=transport,
+            feature_mode="remy",
+            routing_variant_id=routing_variant_id,
+            conversation_id=conversation_id,
+            parent_request_id=parent_request_id,
+            parent_response_id=parent_response_id,
+            dm=dm,
+            timeout=timeout,
+            stall_timeout=stall_timeout,
+            allow_unauth=allow_unauth,
+            persist_conversation=persist_conversation,
+            attachments=attachments,
+            on_frame=on_frame,
+            on_event=on_event,
+            cancel_event=cancel_event,
+            _chrome_retried=_chrome_retried,
+            _remy_fallback_retried=True,
+        )
     return {
         "ok": not failed,
         "http_status": "200" if collected_items else "",
@@ -8887,8 +9063,10 @@ def cmd_use(args: argparse.Namespace) -> int:
         changed = True
 
     if args.feature_mode is not None:
-        saved["feature_mode"] = args.feature_mode
-        touched_keys.add("feature_mode")
+        norm_fm_arg = normalize_feature_mode_setting(args.feature_mode)
+        saved["feature_mode"] = norm_fm_arg
+        saved["feature_mode_explicit"] = norm_fm_arg != "auto"
+        touched_keys.update(("feature_mode", "feature_mode_explicit"))
         changed = True
 
     if args.routing_variant_id is not None:
@@ -9578,8 +9756,12 @@ class ReplSession:
 
         self.effort: str = args.effort if getattr(args, "effort", None) is not None else defaults["effort"]
         self.mode: str = resolve_effective_transport(getattr(args, "mode", None), defaults, cookie_str)
-        self.feature_mode: str = (
+        self.feature_mode: str = normalize_feature_mode_setting(
             args.feature_mode if getattr(args, "feature_mode", None) is not None else defaults["feature_mode"]
+        )
+        self._feature_mode_explicit: bool = bool(
+            (getattr(args, "feature_mode", None) is not None and self.feature_mode != "auto")
+            or (isinstance(state.get("defaults"), dict) and state["defaults"].get("feature_mode_explicit") and self.feature_mode != "auto")
         )
         self.routing_variant_id: str = (
             args.routing_variant_id
@@ -9953,16 +10135,19 @@ class ReplSession:
 
         if cmd_l == "/feature":
             if not arg:
-                print(i18n.tr(f"当前 Agent 子模式: {pal.model(self.feature_mode)} {pal.meta('(可选: auto / remy / janus / vesper / chat)')}") + "\n")
+                eff_now = resolve_effective_feature_mode(self.feature_mode, self.state, model=self.model, mode_id=self.mode_id)
+                disp_f = f"auto ({eff_now})" if self.feature_mode == "auto" else self.feature_mode
+                print(i18n.tr(f"当前 Agent 子模式: {pal.model(disp_f)} {pal.meta('(可选: auto / remy / janus / vesper / chat)')}") + "\n")
                 return True
-            low_f = arg.lower()
-            if low_f == "auto":
-                low_f = _normalize_feature_mode_key("auto", self.state)
-            if low_f not in FEATURE_MODE_MAP:
+            low_f = normalize_feature_mode_setting(arg)
+            if low_f != "auto" and low_f not in FEATURE_MODE_MAP:
                 print(pal.warn("无效子模式，可选: auto / remy / janus / vesper / chat\n"))
                 return True
             self.feature_mode = low_f
-            print(i18n.tr(f"{pal.ok('✓')} Agent 子模式切换为: {pal.model(self.feature_mode)}") + "\n")
+            self._feature_mode_explicit = low_f != "auto"
+            eff_now = resolve_effective_feature_mode(self.feature_mode, self.state, model=self.model, mode_id=self.mode_id)
+            disp_f = f"auto ({eff_now})" if self.feature_mode == "auto" else self.feature_mode
+            print(i18n.tr(f"{pal.ok('✓')} Agent 子模式切换为: {pal.model(disp_f)}") + "\n")
             return True
 
         if cmd_l == "/new":
@@ -10027,12 +10212,13 @@ class ReplSession:
             return True
 
         if cmd_l == "/save":
-            new_defaults = {
+            new_defaults: dict[str, Any] = {
                 "model": self.model,
                 "mode_id": self.mode_id,
                 "effort": self.effort,
                 "mode": self.mode,
                 "feature_mode": self.feature_mode,
+                "feature_mode_explicit": bool(self._feature_mode_explicit and self.feature_mode != "auto"),
                 "routing_variant_id": self.routing_variant_id,
             }
             with _state_flock():
@@ -10333,7 +10519,7 @@ def _build_prompt_toolkit_components(
             elif cmd_l == "/mode":
                 candidates = [("webchannel", "BG3 WebChannel v8 (默认，完整支持 Carbon/Neon)"), ("http", "BG3 HTTP executeSubscription")]
             elif cmd_l == "/feature":
-                candidates = [(k, v) for k, v in FEATURE_MODE_MAP.items()]
+                candidates = [("auto", "AUTO_BY_MODEL (Carbon->remy, Neon/Hydrogen->chat)"), *FEATURE_MODE_MAP.items()]
             elif cmd_l in ("/gw", "/gateway"):
                 candidates = [
                     ("status", "查看 Vertex 网关状态与 Base URL"),

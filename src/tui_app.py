@@ -1109,7 +1109,7 @@ class TuiSlashCompleter(Completer):
         elif cmd_l == "/mode":
             candidates = [("webchannel", "BG3 WebChannel v8 (默认，完整支持 Carbon/Neon)"), ("http", "BG3 HTTP executeSubscription")]
         elif cmd_l == "/feature":
-            candidates = [(k, v) for k, v in ga.FEATURE_MODE_MAP.items()]
+            candidates = [("auto", "AUTO_BY_MODEL (Carbon->remy, Neon/Hydrogen->chat)"), *ga.FEATURE_MODE_MAP.items()]
         elif cmd_l in ("/gw", "/gateway"):
             candidates = [
                 ("start", "启动本地 Vertex AI 兼容网关（可加端口号）"),
@@ -1253,8 +1253,12 @@ class GeminiTuiApp:
 
         self.effort: str = args.effort if getattr(args, "effort", None) is not None else defaults["effort"]
         self.mode: str = ga.resolve_effective_transport(getattr(args, "mode", None), defaults, cookie_str)
-        self.feature_mode: str = (
+        self.feature_mode: str = ga.normalize_feature_mode_setting(
             args.feature_mode if getattr(args, "feature_mode", None) is not None else defaults["feature_mode"]
+        )
+        self._feature_mode_explicit: bool = bool(
+            (getattr(args, "feature_mode", None) is not None and self.feature_mode != "auto")
+            or (isinstance(self.state.get("defaults"), dict) and self.state["defaults"].get("feature_mode_explicit") and self.feature_mode != "auto")
         )
         self.routing_variant_id: str = (
             args.routing_variant_id
@@ -3519,16 +3523,19 @@ class GeminiTuiApp:
 
         if cmd_l == "/feature":
             if not arg:
-                self.add_notice("Agent 子模式", [f"当前: {self.feature_mode}（可选: auto / remy / janus / vesper / chat）"], level="info")
+                eff_now = ga.resolve_effective_feature_mode(self.feature_mode, self.state, model=self.model, mode_id=self.mode_id)
+                disp_f = f"auto ({eff_now})" if self.feature_mode == "auto" else self.feature_mode
+                self.add_notice("Agent 子模式", [f"当前: {disp_f}（可选: auto / remy / janus / vesper / chat）"], level="info")
                 return True
-            low_f = arg.lower()
-            if low_f == "auto":
-                low_f = ga._normalize_feature_mode_key("auto", self.state)
-            if low_f not in ga.FEATURE_MODE_MAP:
+            low_f = ga.normalize_feature_mode_setting(arg)
+            if low_f != "auto" and low_f not in ga.FEATURE_MODE_MAP:
                 self.add_notice("无效子模式", ["可选: auto / remy / janus / vesper / chat"], level="warn")
                 return True
             self.feature_mode = low_f
-            self.flash(f"Agent 子模式 -> {self.feature_mode}")
+            self._feature_mode_explicit = low_f != "auto"
+            eff_now = ga.resolve_effective_feature_mode(self.feature_mode, self.state, model=self.model, mode_id=self.mode_id)
+            disp_f = f"auto ({eff_now})" if self.feature_mode == "auto" else self.feature_mode
+            self.flash(f"Agent 子模式 -> {disp_f}")
             self.touch()
             return True
 
@@ -3574,12 +3581,13 @@ class GeminiTuiApp:
             return True
 
         if cmd_l == "/save":
-            new_defaults = {
+            new_defaults: dict[str, Any] = {
                 "model": self.model,
                 "mode_id": self.mode_id,
                 "effort": self.effort,
                 "mode": self.mode,
                 "feature_mode": self.feature_mode,
+                "feature_mode_explicit": bool(self._feature_mode_explicit and self.feature_mode != "auto"),
                 "routing_variant_id": self.routing_variant_id,
             }
             with ga._state_flock():

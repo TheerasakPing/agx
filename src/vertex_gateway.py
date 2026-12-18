@@ -1403,10 +1403,13 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         if isinstance(snap_or_summary, dict):
             m_name = self._sanitize_header_val(snap_or_summary.get("modelAttributionName"))
             r_cat = self._sanitize_header_val(snap_or_summary.get("resolvedModeCategory"))
+            t_lvl = self._sanitize_header_val(snap_or_summary.get("thinkingLevel"))
             if m_name:
                 attr["actual_model"] = m_name
             if r_cat:
                 attr["resolved_category"] = r_cat
+            if t_lvl:
+                attr["thinking_level"] = t_lvl
         ch_clean = self._sanitize_header_val(channel)
         if ch_clean:
             attr["transport"] = ch_clean
@@ -1485,12 +1488,13 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
         )
         self.send_header(
             "Access-Control-Expose-Headers",
-            "X-Agx-Actual-Model, X-Agx-Resolved-Category, X-Agx-Transport",
+            "X-Agx-Actual-Model, X-Agx-Resolved-Category, X-Agx-Thinking-Level, X-Agx-Transport",
         )
         attr: dict[str, str] = getattr(self, "_upstream_attr", None) or {}
         for key, header in (
             ("actual_model", "X-Agx-Actual-Model"),
             ("resolved_category", "X-Agx-Resolved-Category"),
+            ("thinking_level", "X-Agx-Thinking-Level"),
             ("transport", "X-Agx-Transport"),
         ):
             if attr.get(key):
@@ -1981,21 +1985,26 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 is_ultra_model = resolved_cat == "MODE_CATEGORY_ULTRA"
             except Exception:  # noqa: BLE001
                 is_ultra_model = str(bg3_model or "").strip().lower() in ("ultra", "carbon", "4-carbon", "gemini-4-carbon")
-        if raw_fm in (None, "auto") and has_tools:
-            if is_ultra_model and bool(state.get("agent_supported", True)):
-                # 4 Carbon (MODE_CATEGORY_ULTRA) 在 WebChannel 通道下要求 remy Agent 后端；
-                # 若切到纯 chat 模式会在服务端停留在 ROUTED 阶段，因此 Ultra 保持默认 remy。
-                feature_mode: str | None = None
+        if raw_fm in (None, "auto"):
+            if has_tools:
+                if is_ultra_model and bool(state.get("agent_supported", True)):
+                    # 4 Carbon (MODE_CATEGORY_ULTRA) 在 WebChannel 通道下要求 remy Agent 后端；
+                    # 若切到纯 chat 模式会在服务端停留在 ROUTED 阶段，因此 Ultra 保持默认 remy。
+                    feature_mode: str | None = "remy" if raw_fm == "auto" else None
+                else:
+                    # 非 Ultra 模型携带客户端工具定义时默认走纯对话模式 (chat)，避免漂移进云端 Remy 沙盒/Canvas
+                    feature_mode = "chat"
             else:
-                # 非 Ultra 模型携带客户端工具定义时默认走纯对话模式 (chat)，避免漂移进云端 Remy 沙盒/Canvas
-                feature_mode = "chat"
+                # 无客户端 tools 时由底层 stream_gemini_turn 按具体模型自动延迟解析（Ultra -> remy, 非 Ultra -> chat + 空断流回退）
+                feature_mode = "auto" if raw_fm == "auto" else None
         else:
-            feature_mode = ga._normalize_feature_mode_key(raw_fm, state) if raw_fm == "auto" else raw_fm
-        if feature_mode is not None and feature_mode not in ga.FEATURE_MODE_MAP:
+            norm_fm = ga.normalize_feature_mode_setting(raw_fm)
+            feature_mode = norm_fm if norm_fm != raw_fm and norm_fm in ga.FEATURE_MODE_MAP else raw_fm
+        if feature_mode is not None and feature_mode != "auto" and feature_mode not in ga.FEATURE_MODE_MAP:
             raise VertexApiError(
                 400,
                 "INVALID_ARGUMENT",
-                f"Invalid feature_mode '{feature_mode}'. Supported values: {', '.join(ga.FEATURE_MODE_MAP)}.",
+                f"Invalid feature_mode '{feature_mode}'. Supported values: auto, {', '.join(ga.FEATURE_MODE_MAP)}.",
             )
         conv_id = (self.headers.get("x-agx-conversation-id") or "").strip()
         return transport, feature_mode, conv_id
@@ -2209,11 +2218,12 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self._raise_gateway_error(protocol, 400, "INVALID_ARGUMENT", str(exc))
 
-            explicit_fm = bool(
+            raw_explicit_fm = (
                 (self.headers.get("x-agx-feature-mode") or "").strip()
                 or self.server.default_feature_mode
                 or str(cfg.get("feature_mode") or "").strip()
-            )
+            ).strip().lower()
+            explicit_fm = bool(raw_explicit_fm and raw_explicit_fm != "auto")
             allow_remy_fallback = bool(not explicit_fm and feature_mode == "chat" and slot_state.get("agent_supported", True))
             eff_tr_label = ga.resolve_effective_transport(transport, ga.get_effective_defaults(slot_state), slot_cookie)
             self._observe_upstream_attribution(None, eff_tr_label)
@@ -2548,15 +2558,15 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
             if attempt >= GW_TOOL_MAX_DRIFT_RETRIES:
                 break
 
-            # Issue #16 / #10 / #11: When auto-selected `chat` mode stalls or repeatedly hits sandbox codeExecution / canned error
-            # with zero committed output, automatically fall back to `remy` (None) for subsequent retry attempts.
+            # Issue #16 / #10 / #11 / #19: When auto-selected `chat` mode stalls or repeatedly hits sandbox codeExecution / canned error
+            # with zero committed output, explicitly fall back to `"remy"` for subsequent retry attempts.
             if (
                 allow_remy_fallback
                 and cur_feature_mode == "chat"
                 and not gate_released
                 and drift_reason in ("stream_stall", "builtin_code_exec", "canned_error_drift", "unattached_tool_hallucination")
             ):
-                cur_feature_mode = None
+                cur_feature_mode = "remy"
 
             if gate_released and clean_final_text:
                 committed_prefix = combined_text
