@@ -198,17 +198,51 @@ try {{
       }});
       return true;
     }}, {{url: backTarget.href, headers, timeoutMs: Math.max(1000, Number(req.timeoutMs) || 30000)}});
-    const forwardResponse = await page.fetch(target.href, options);
-    const forwardUrl = new URL(forwardResponse.url || target.href);
-    if (forwardUrl.protocol !== "https:" || !allowedOrigins.includes(forwardUrl.origin)) {{
-      throw new Error("Forward request redirected outside the trusted Gemini allowlist.");
-    }}
+    // Execute the forward request in the same authenticated page context as the
+    // backchannel. page.fetch() uses the Ego SDK transport and can stall while a
+    // long-lived WebChannel backchannel is active; native fetch keeps both
+    // requests under Chromium's cookie jar and service-worker/network stack.
+    await page.evaluate(({{url, method, headers, bodyBase64, timeoutMs}}) => {{
+      const controller = new AbortController();
+      window.__agxForwardController = controller;
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      window.__agxForwardState = {{done: false, result: null}};
+      window.__agxForwardPromise = (async () => {{
+        try {{
+          let body;
+          if (bodyBase64) {{
+            const binary = atob(bodyBase64);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+            body = bytes;
+          }}
+          const response = await fetch(url, {{method, headers, body, credentials: "include", redirect: "follow", signal: controller.signal}});
+          const text = await response.text();
+          return {{status: response.status, statusText: response.statusText, url: response.url || url,
+            headers: Object.fromEntries(response.headers.entries()), body: text}};
+        }} catch (error) {{
+          return {{status: 0, statusText: "", url, headers: {{}}, body: "",
+            error: String(error?.message || error).slice(0, 300)}};
+        }} finally {{ clearTimeout(timer); }}
+      }})().then((value) => {{
+        window.__agxForwardState = {{done: true, result: value}};
+        return value;
+      }});
+      return true;
+    }}, {{url: target.href, method: options.method, headers, bodyBase64: req.bodyBase64,
+      timeoutMs: Math.max(1000, Number(req.timeoutMs) || 30000)}});
     let backchannel = null;
+    let forwardResult = null;
     let emittedChunks = 0;
     let cancelSent = false;
     const pollDeadline = Date.now() + Math.max(1000, Number(req.timeoutMs) || 30000) + 5000;
     while (Date.now() < pollDeadline) {{
-      const state = await page.evaluate(() => window.__agxBackchannelState || {{done: false, result: null, chunks: []}});
+      const states = await page.evaluate(() => ({{
+        back: window.__agxBackchannelState || {{done: false, result: null, chunks: []}},
+        forward: window.__agxForwardState || {{done: false, result: null}}
+      }}));
+      const state = states.back;
+      if (states.forward.done) forwardResult = states.forward.result;
       const chunks = Array.isArray(state.chunks) ? state.chunks : [];
       if (req.eventPath && chunks.length > emittedChunks) {{
         for (const chunk of chunks.slice(emittedChunks)) {{
@@ -223,23 +257,29 @@ try {{
           await page.evaluate(() => window.__agxBackchannelController?.abort());
         }} catch {{}}
       }}
-      if (state.done) {{
+      if (state.done && states.forward.done) {{
         backchannel = state.result;
+        forwardResult = states.forward.result;
         break;
       }}
       await new Promise((resolve) => setTimeout(resolve, 40));
     }}
-    if (!backchannel) throw new Error("Timed out waiting for the Gemini WebChannel backchannel.");
+    if (!backchannel || !forwardResult) throw new Error("Timed out waiting for the Gemini WebChannel forward/backchannel pair.");
+    if (forwardResult.error) throw new Error(`Gemini WebChannel forward request failed: ${{forwardResult.error}}`);
+    const forwardUrl = new URL(forwardResult.url || target.href);
+    if (forwardUrl.protocol !== "https:" || !allowedOrigins.includes(forwardUrl.origin)) {{
+      throw new Error("Forward request redirected outside the trusted Gemini allowlist.");
+    }}
     const backUrl = new URL(backchannel.url || backTarget.href);
     if (backUrl.protocol !== "https:" || !allowedOrigins.includes(backUrl.origin)) {{
       throw new Error("Backchannel redirected outside the trusted Gemini allowlist.");
     }}
     result = {{
-      status: Number(forwardResponse.status),
-      statusText: String(forwardResponse.statusText || ""),
+      status: Number(forwardResult.status),
+      statusText: String(forwardResult.statusText || ""),
       url: forwardUrl.href,
-      headers: responseHeadersOf(forwardResponse),
-      body: String(forwardResponse.body ?? ""),
+      headers: forwardResult.headers || {{}},
+      body: String(forwardResult.body ?? ""),
       backchannel
     }};
   }} else if (req.bodyIsBinary) {{

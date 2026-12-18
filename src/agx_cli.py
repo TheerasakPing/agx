@@ -2774,6 +2774,10 @@ def resolve_effective_transport(
     if cand not in ("http", "webchannel"):
         cand = "webchannel"
     if cand == "webchannel":
+        # Ego Browser computes SAPISIDHASH inside the authenticated browser page;
+        # its session is intentionally not exported as a cookie string.
+        if is_ego_browser_enabled():
+            return "webchannel"
         if not cookie_str:
             return "http"
         health = check_cookie_health(cookie_to_dict(cookie_str))
@@ -6906,6 +6910,22 @@ def stream_gemini_turn(
                                 saw_terminal = True
         return got_business_event
 
+    ego_streamed_chunks = 0
+    buf = ""
+
+    def _on_ego_backchannel_chunk(chunk: str) -> bool:
+        nonlocal buf, ego_streamed_chunks, idle_deadline, cancelled
+        if not isinstance(chunk, str) or not chunk:
+            return False
+        ego_streamed_chunks += 1
+        raw_chunks.append(chunk)
+        frames, buf = parse_webchannel_frames(buf + chunk)
+        if _consume_frames(frames) and not saw_terminal:
+            idle_deadline = time.monotonic() + eff_wc_idle
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+        return saw_terminal or cancelled
+
     try:
         _, _, handshake = run_curl_request(
             url=handshake_url,
@@ -6976,6 +6996,85 @@ def stream_gemini_turn(
                     f"{endpoint}?gsessionid={gsid_q}&VER=8&RID=rpc&SID={sid_q}"
                     f"&AID={last_aid}&CI=0&TYPE=xmlhttp&%24httpHeaders={encoded_auth_hdrs}&t={back_attempt + 1}{authuser_qs}"
                 )
+                if is_ego_browser_enabled(local_state):
+                    import ego_browser
+                    if not sent_forward:
+                        forward_url = (
+                            f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
+                            f"&RID={base_rid + 1}&AID={last_aid}&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+                        )
+                        post_body = (
+                            "count=2&ofs=0"
+                            f"&req0___data__={urllib.parse.quote(req0, safe='')}"
+                            f"&req1___data__={urllib.parse.quote(req1, safe='')}"
+                        )
+                        try:
+                            exchange = ego_browser.webchannel_exchange(
+                                back_url,
+                                forward_url,
+                                headers=form_headers,
+                                body=post_body,
+                                timeout=max(10, wc_idle_to),
+                                on_chunk=_on_ego_backchannel_chunk,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            return {
+                                "ok": False,
+                                "http_status": "502",
+                                "summary": {},
+                                "meta": meta,
+                                "elapsed": max(0.0, time.monotonic() - turn_t0),
+                                "timed_out": False,
+                                "cancelled": False,
+                                "stderr_text": i18n.tr(f"Ego Lite WebChannel exchange failed: {exc}"),
+                                "raw_preview": str(exc)[:600],
+                                "channel": "webchannel",
+                            }
+                        forward_status = str(exchange.get("status", ""))
+                        if forward_status != "200":
+                            return {
+                                "ok": False,
+                                "http_status": forward_status or "502",
+                                "summary": {},
+                                "meta": meta,
+                                "elapsed": max(0.0, time.monotonic() - turn_t0),
+                                "timed_out": False,
+                                "cancelled": False,
+                                "stderr_text": i18n.tr(
+                                    f"WebChannel forward request failed (HTTP {forward_status or 'unknown'}): "
+                                    f"{str(exchange.get('body') or '')[:300]}"
+                                ),
+                                "raw_preview": str(exchange.get("body") or "")[:600],
+                                "channel": "webchannel",
+                            }
+                        sent_forward = True
+                        back_result = exchange.get("backchannel") or {}
+                    else:
+                        back_result = ego_browser.request(
+                            back_url,
+                            method="GET",
+                            headers=base_headers,
+                            timeout=max(10, wc_idle_to),
+                        )
+                    back_body = str(back_result.get("body") or "")
+                    if back_result.get("error") and not back_body and not saw_terminal and not cancelled:
+                        stderr_text = i18n.tr(f"Ego Lite WebChannel backchannel: {str(back_result.get('error'))[:300]}")
+                        break
+                    if back_body and ego_streamed_chunks == 0:
+                        raw_chunks.append(back_body)
+                        frames, buf = parse_webchannel_frames(buf + back_body)
+                        if _consume_frames(frames) and not saw_terminal:
+                            idle_deadline = time.monotonic() + eff_wc_idle
+                        if buf.strip():
+                            rem_frames, buf = parse_webchannel_frames(buf)
+                            if _consume_frames(rem_frames) and not saw_terminal:
+                                idle_deadline = time.monotonic() + eff_wc_idle
+                    if saw_terminal or cancelled:
+                        break
+                    if time.monotonic() >= min(idle_deadline, wall_deadline):
+                        timed_out = True
+                        break
+                    continue
                 back_cfg = _build_curl_config(
                     url=back_url,
                     method="GET",

@@ -75,10 +75,15 @@ class WebChannelDefaultAndReconnectTests(unittest.TestCase):
         full_ck = "__Secure-1PSID=abc; SAPISID=s1; __Secure-1PAPISID=p1"
         self.assertEqual(ga.resolve_effective_transport(None, defs, full_ck), "webchannel")
 
-        # Incomplete or empty cookie without SAPISID/3PAPISID -> falls back cleanly to http unless explicitly forced
+        # Ego Browser keeps the cookie jar in Chromium and signs inside the page.
+        with mock.patch.object(ga, "is_ego_browser_enabled", return_value=True):
+            self.assertEqual(ga.resolve_effective_transport(None, defs, ""), "webchannel")
+
+        # Without Ego Browser, incomplete or empty cookies still fall back to HTTP.
         no_sig_ck = "__Secure-1PSID=abc; SID=xyz"
-        self.assertEqual(ga.resolve_effective_transport(None, defs, ""), "http")
-        self.assertEqual(ga.resolve_effective_transport(None, defs, no_sig_ck), "http")
+        with mock.patch.object(ga, "is_ego_browser_enabled", return_value=False):
+            self.assertEqual(ga.resolve_effective_transport(None, defs, ""), "http")
+            self.assertEqual(ga.resolve_effective_transport(None, defs, no_sig_ck), "http")
         self.assertEqual(ga.resolve_effective_transport("webchannel", defs, no_sig_ck), "webchannel")
         self.assertEqual(ga.resolve_effective_transport("http", defs, full_ck), "http")
 
